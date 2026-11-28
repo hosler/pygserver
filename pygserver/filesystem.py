@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import re
+import stat
 import hashlib
 import time
 import weakref
@@ -718,6 +719,87 @@ class FileSystem:
         if '/' in name or '\\' in name:
             return False
         return not has_control_chars(name)
+
+    # -- level files a script may write or remove -------------------------------
+    #
+    # GS1 `copylevel` / `deletelevel` take file names from script input. The
+    # reference joins them to the level's folder unchecked (GS1Commands.cpp:
+    # 1062-1074, 1107-1123 on origin/beta4); the confinement below is ours and
+    # the reference has none. A name is accepted only when it is a bare file
+    # name (is_bare_filename: no separator, `..`, NUL or other control
+    # character, leading dot; an absolute path has a separator) carrying a
+    # level suffix, and the file lies inside the world's level folder after
+    # every symlink is resolved. An existing file is only ever a regular file
+    # (never a symlink, folder or device), so nothing but a level file is
+    # overwritten or removed.
+
+    @classmethod
+    def is_level_suffix(cls, name: str) -> bool:
+        """The suffix test the level index uses (LevelManager.level_paths):
+        a level extension, compared case-insensitively."""
+        return Path(name).suffix.lower() in cls.LEVEL_FILE_EXTENSIONS
+
+    @staticmethod
+    def _inside(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+    @classmethod
+    def confined_level_file(cls, levels_root, directory, name: str,
+                            must_exist: bool) -> Tuple[Optional[Path], str]:
+        """(path, '') for `name` in `directory` when every rule above holds,
+        else (None, reason). With `must_exist` the file has to be there; without
+        it a missing file is fine (a copy target)."""
+        if not cls.is_bare_filename(name):
+            return None, "not a plain file name"
+        if not cls.is_level_suffix(name):
+            return None, "no level suffix"
+        try:
+            root = Path(levels_root).resolve(strict=True)
+            folder = Path(directory).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None, "level folder missing"
+        if not cls._inside(folder, root) or not folder.is_dir():
+            return None, "folder outside the level folder"
+        candidate = Path(directory) / name
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            info = None
+        except OSError:
+            return None, "cannot stat"
+        if info is None:
+            if must_exist:
+                return None, "no such file"
+        elif not stat.S_ISREG(info.st_mode):
+            return None, "existing entry is not a regular file"
+        try:
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return None, "cannot resolve"
+        if resolved.parent != folder or not cls._inside(resolved, root):
+            return None, "resolves outside the level folder"
+        return candidate, ""
+
+    @classmethod
+    def confined_level_source(cls, levels_root, path) -> Tuple[Optional[Path], str]:
+        """(path, '') when an indexed level file may be read for a copy: a
+        level suffix, and it resolves to a regular file inside the level
+        folder (a symlink to another level there is fine)."""
+        path = Path(path)
+        if not cls.is_level_suffix(path.name):
+            return None, "no level suffix"
+        try:
+            root = Path(levels_root).resolve(strict=True)
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None, "no such file"
+        if not cls._inside(resolved, root) or not resolved.is_file():
+            return None, "resolves outside the level folder"
+        return path, ""
 
     # -- foldersconfig.txt ------------------------------------------------------
     #

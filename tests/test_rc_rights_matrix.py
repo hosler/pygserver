@@ -49,6 +49,7 @@ def rc(tmp_path):
         id=2, account_name="target", nickname="Target", hearts=1, max_hearts=3,
         rupees=9, bombs=4, arrows=2, disconnect=AsyncMock(), warp=AsyncMock(),
         send_raw=AsyncMock(), flags={}, weapons=[], chests_opened=[],
+        logged_in=True, connection_type=PLTYPE.CLIENT, account_loaded=True,
     )
     server.get_player = MagicMock(return_value=target_player)
     server.get_player_by_name = MagicMock(return_value=target_player)
@@ -101,7 +102,8 @@ def effect(rc, name, caplog):
                             and (rc.root / "config/foldersconfig.txt").read_text() == "levels/*\n"),
         "props_read": lambda: rc.manager._build_player_props.called,
         "props_write": lambda: any(b"set the attributes of player" in c.args[0] for c in rc.player.send_raw.await_args_list),
-        "reset": lambda: rc.target_player.rupees == 0,
+        "reset": lambda: (bool(rc.target_player.disconnect.await_count)
+                          and rc.server.account_manager.get_account("target") is not rc.target),
         "disconnect": lambda: bool(rc.target_player.disconnect.await_count),
         "levels": lambda: bool(rc.server.world.reload_levels.await_count),
         "message": lambda: bool(rc.server.broadcast_to_all.await_count),
@@ -134,6 +136,35 @@ def test_privileged_packet_matrix(rc, caplog, packet_id, right, payload, denial,
     if not allowed:
         assert rc.target.to_dict() == before
         assert rc.player.send_raw.await_args.args[0] == build_rc_chat("Server: " + denial)
+
+
+def test_reset_keeps_the_rc_fields_and_drops_the_player(rc):
+    """msgPLI_RC_PLAYERPROPSRESET (PlayerRCPackets.cpp:563-627, 580991c0):
+    the account becomes the default one under its own name, keeping online
+    time, comments, IP range, rights and folders; an online player is told
+    and dropped without saving; every RC hears of it."""
+    rc.target.rupees = 500
+    rc.target.kills = 9
+    rc.target.comments = "keep me"
+    rc.target.online_time = 1234
+    rc.target.admin_ip = "10.*"
+    rc.target.admin_rights = RCRight.BAN
+    rc.target.folders = ["r levels/*"]
+    rc.session.rights = RCRight.RESETATTRIBUTES
+    rc.manager._sessions[rc.player.id] = rc.session
+    rc.manager._broadcast_rc_message = AsyncMock()
+    asyncio.run(rc.manager.handle_packet(rc.player, PLI.RC_PLAYERPROPSRESET, b"target"))
+    rc.flush()
+    fresh = rc.server.account_manager.get_account("target")
+    assert (fresh.rupees, fresh.kills) == (0, 0)
+    assert (fresh.comments, fresh.online_time, fresh.admin_ip, fresh.admin_rights,
+            fresh.folders) == ("keep me", 1234, "10.*", RCRight.BAN, ["r levels/*"])
+    assert rc.target_player.account_loaded is False
+    rc.target_player.disconnect.assert_awaited_once_with("Your account was reset by admin")
+    rc.manager._broadcast_rc_message.assert_awaited_once_with(
+        "admin has reset the attributes of account: target")
+    on_disk = rc.server.account_manager.get_account("target", reload=True)
+    assert on_disk.rupees == 0 and on_disk.comments == "keep me"
 
 
 @pytest.mark.parametrize("staff_admin", [False, True])

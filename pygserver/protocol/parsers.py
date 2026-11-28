@@ -17,6 +17,7 @@ from .colors import clamp_colors, colors_wire_width
 from .constants import (
     PLPROP
 )
+from .constants import PLPROP_GRALATS2
 from .constants import BDMODE, BDPROP, LevelItemType, NPCBLOCKFLAG, NPCPROP, NPCVISFLAG, PLI, PLO, PLPERM, PLSTATUS  # noqa: F401  - kept: original import block (star-import consumers rely on it)
 from .packet_codec import PacketBuilder  # noqa: F401  - kept: original import block (star-import consumers rely on it)
 from reborn_protocol.props import NPC_PROPS, encode_value  # noqa: F401  - kept: original import block (star-import consumers rely on it)
@@ -45,7 +46,8 @@ def parse_login_packet(data: bytes) -> dict:
     """
     reader = PacketReader(data)
 
-    client_type = reader.read_gchar()
+    # PlayerClient.cpp:298: `1 << readGChar()`, a signed read.
+    client_type = reader.read_gchar_signed()
     # RC (bit index 1) and NC (bit index 3) negotiate generation 2 before the
     # rest of the login is read, so neither puts a key byte on the wire. Keep
     # CLIENT (0) and all other types on the established generation-5 path:
@@ -146,6 +148,7 @@ _INBOUND_PROP_HANDLERS = {
     PLPROP.MAXPOWER: _store(PLPROP.MAXPOWER),
     PLPROP.CURPOWER: _store(PLPROP.CURPOWER),
     PLPROP.RUPEESCOUNT: _store(PLPROP.RUPEESCOUNT),
+    PLPROP_GRALATS2: _store(PLPROP_GRALATS2),
     PLPROP.ARROWSCOUNT: _store(PLPROP.ARROWSCOUNT),
     PLPROP.BOMBSCOUNT: _store(PLPROP.BOMBSCOUNT),
     PLPROP.GLOVEPOWER: _store(PLPROP.GLOVEPOWER),
@@ -223,18 +226,15 @@ def read_level_warp_axis(reader: PacketReader) -> float:
     """One X or Y byte of PLI_LEVELWARP/LEVELWARPMOD, in tiles.
 
     msgPLI_LEVELWARP (origin/beta4 server/src/player/packets/
-    PlayerClientPackets.cpp:59) reads `static_cast<int16_t>(readGChar() * 8)`
+    PlayerClientPackets.cpp:58) reads `static_cast<int16_t>(readGChar() * 8)`
     local pixels. gs2lib's readGChar returns a signed `char` of `byte - 32`
-    (CString.cpp:1824-1829), so the half-tile count is that value wrapped into
+    (read_gchar_signed), so the half-tile count is that value wrapped into
     -128..127 (bytes 0xA0..0xFF and below 0x20 are negative), a pixel value
     of -1024..1016, i.e. -64..63.5 tiles. The C# client sends
     floor(2 * tile) + 0x20 as one byte (FourPlay TClient.cpp:1215-1233), the
     same half tiles.
     """
-    half = (reader.read_byte() - 32) & 0xFF
-    if half > 127:
-        half -= 256
-    return half * 8 / 16.0
+    return reader.read_gchar_signed() * 8 / 16.0
 
 
 def parse_level_warp(data: bytes) -> Tuple[float, float, str]:
@@ -278,7 +278,7 @@ def parse_trigger_action(data: bytes) -> Tuple[int, float, float, str, List[str]
         Tuple of (npc_id, x, y, action, params)
     """
     reader = PacketReader(data)
-    npc_id = reader.read_gint3()
+    npc_id = reader.read_unsigned_gint3()
     x = reader.read_gchar() / 2.0
     y = reader.read_gchar() / 2.0
     action_str = reader.remaining().decode('latin-1', errors='replace').strip()

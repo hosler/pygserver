@@ -270,7 +270,8 @@ class Player(LevelTransitions, MovementHandlers, CombatHandlers, ItemHandlers,
 
             if packet_id == PLI.RAWDATA:
                 reader = PacketReader(packet_body)
-                self._raw_packet_size = reader.read_gint3()
+                # IPacketHandler.h:369-373: m_rawPacketSize = readGUInt().
+                self._raw_packet_size = reader.read_unsigned_gint3()
                 self._raw_packet_data.clear()
                 continue
 

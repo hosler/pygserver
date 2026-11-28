@@ -72,6 +72,13 @@ def hurt_dxdy_from_wire(raw) -> Optional[Tuple[int, int]]:
             clamp_hurt_half_pixels(raw[1] - _HURT_WIRE_BIAS))
 
 
+def sparring_zone_script(client_script: str) -> bool:
+    """The sparring-zone test of NPC.cpp:779-781 on a clientside script with
+    its line ends mangled to 0xa7 (the reference's minify drops `\r`)."""
+    mangled = (client_script or "").replace("\r", "").replace("\n", "\xa7")
+    return mangled in ("sparringzone", "//#CLIENTSIDE\xa7sparringzone")
+
+
 def split_gs1_script(code: str, npcserver: bool) -> tuple[str, str]:
     """Split GS1 source using GServer-v2 Script.cpp:415-483 script modes.
 
@@ -663,6 +670,11 @@ class NPC:
             if prop_id not in self._prop_values or self._prop_values[prop_id] != value:
                 self._prop_values[prop_id] = value
                 self._prop_times[prop_id] = now
+        if self.__dict__.pop('_force_position_props', False):
+            # A move queue ended by a wall (npc_motion._advance).
+            for prop_id in (NPCPROP.X, NPCPROP.Y, NPCPROP.X2, NPCPROP.Y2):
+                if prop_id in self._prop_times:
+                    self._prop_times[prop_id] = now
         seen = set()
         for index, image in self.showimgs.items():
             for prop_id, value in image.items():
@@ -765,6 +777,10 @@ class NPC:
             classes = self.joined_class_list()
             if classes:
                 props[NPCPROP.CLASS] = classes
+        elif include_script and self.client_script and not self.raw_script_sent:
+            # Modern server with the NPC server, no bytecode: the clientside
+            # text is withheld (Script.cpp:630-641); the prop stays empty.
+            props[NPCPROP.SCRIPT] = ""
         elif include_script and self.client_script:
             script = self.client_script.replace("\n", "\xa7").encode(
                 "latin-1", errors="replace")
@@ -806,6 +822,23 @@ class NPC:
         for prop_id, val in self.gattribs.items():
             props[prop_id] = val
         return props
+
+    @property
+    def raw_script_sent(self) -> bool:
+        """Whether the clientside text goes in NPCPROP_SCRIPT when no
+        bytecode does (Script::compileScript, Script.cpp:586-643): always
+        without the NPC server or off the modern generation; on modern only
+        for a sparring zone or when the default client engine is GS1."""
+        gate = self._bytecode_gate
+        if gate is None or not gate():
+            return True
+        return self.is_sparring_zone or getattr(self, '_client_engine_gs1', True)
+
+    @property
+    def is_sparring_zone(self) -> bool:
+        """NPC.cpp:779-781: the clientside script, line ends mangled to 0xa7,
+        is exactly `sparringzone` or `//#CLIENTSIDE` + 0xa7 + `sparringzone`."""
+        return sparring_zone_script(self.client_script)
 
     @property
     def bytecode_active(self) -> bool:
@@ -1330,7 +1363,13 @@ class NPCManager:
         npc.__dict__.pop("_gs1_class_pending", None)
         npc.gs1_source = code
         npc.client_script = client_code
-        npc.client_bytecode = self._compile_client_half(npc, client_code)
+        # NPCServer.cpp:60-61: default_scriptengine_client, else
+        # default_scriptengine, else GS1.
+        engine = (getattr(config, 'default_scriptengine_client', '')
+                  or getattr(config, 'default_scriptengine', '') or 'gs1')
+        npc._client_engine_gs1 = str(engine).strip().lower() == 'gs1'
+        npc.client_bytecode = (b"" if sparring_zone_script(client_code)
+                               else self._compile_client_half(npc, client_code))
         from .gs2 import GS2ScriptManager, note_gs2_server_half
         gs2 = getattr(self.server, "gs2_manager", None)
         npc._bytecode_gate = (gs2.npc_bytecode_enabled
@@ -1364,8 +1403,8 @@ class NPCManager:
         bytecode, error = manager.compile_npc_client(client_code, who)
         if error:
             # ScriptEngineGS2.cpp:73-82: errors go to the NCs and the log, the
-            # half is not delivered as bytecode. Unlike the reference (which
-            # drops it, Script.cpp:535-537) the text stays as the fallback.
+            # half is not delivered as bytecode; the text goes instead only
+            # when NPC.raw_script_sent allows it (Script.cpp:630-641).
             logger.warning("GS2 client script of NPC %s failed to compile: %s",
                            who, error)
             nc_manager = getattr(self.server, "nc_manager", None)

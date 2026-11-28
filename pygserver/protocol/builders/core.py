@@ -405,9 +405,11 @@ def build_list_processes(processes: List[str]) -> bytes:
 # Player State Packets
 # =============================================================================
 
-def build_warp_failed() -> bytes:
-    """Build PLO_WARPFAILED packet."""
+def build_warp_failed(level_name: str = "") -> bytes:
+    """Build PLO_WARPFAILED: `{15}<level name>`, the name raw
+    (PlayerClientPackets.cpp:66, PlayerClient.cpp:1223)."""
     builder = PacketBuilder().write_gchar(PLO.WARPFAILED)
+    builder.write_string(level_name)
     builder.write_newline()
     return builder.build()
 

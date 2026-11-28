@@ -2,14 +2,15 @@
 
 import logging
 
-from ..protocol.constants import PLI
+from ..lookup import player_by_id
+from ..protocol.constants import PLI, PLO, PLTYPE
 from ..trigger_commands import dispatch_trigger_command
 from ..protocol.packets import (
     PacketReader,
     build_chat,
     build_private_message,
     build_show_img_player,
-    build_trigger_action,
+    build_relay,
 )
 from .registry import handles
 
@@ -61,8 +62,13 @@ class CommunicationHandlers:
             return
 
         reader = PacketReader(data)
-        count = reader.read_gshort()
-        target_ids = [reader.read_gshort() for _ in range(count)]
+        # Player.cpp:1850-1852: a readGUShort count, then readGUShort ids.
+        # The ids stop at the end of the data; the reference keeps reading
+        # zero bytes (id 61408) up to the count.
+        count = reader.read_unsigned_gshort()
+        target_ids = []
+        while len(target_ids) < count and reader.pos + 1 < len(reader.data):
+            target_ids.append(reader.read_unsigned_gshort())
         message = reader.remaining().decode('latin-1', errors='replace')
         is_mass = len(target_ids) > 1
 
@@ -75,7 +81,7 @@ class CommunicationHandlers:
                 if irc is not None:
                     await irc.route_external_pm(self, target_id, message)
                 continue
-            target = self.server.get_player(target_id)
+            target = player_by_id(self.server, target_id, PLTYPE.ANYPLAYER)  # Player.cpp:1892
             if target:
                 packet = build_private_message(
                     self.id, self.nickname, message, is_mass=is_mass
@@ -166,7 +172,7 @@ class CommunicationHandlers:
         parses garbage.
         """
         reader = PacketReader(data)
-        npc_id = reader.read_gint3()
+        npc_id = reader.read_unsigned_gint3()
         x = reader.read_gchar() / 2.0
         y = reader.read_gchar() / 2.0
         action = reader.remaining().decode('latin-1', errors='replace')
@@ -177,8 +183,14 @@ class CommunicationHandlers:
             return
 
         # Handle serverside triggers
+        # PlayerClientPackets.cpp:1081-1082, 1312-1319: the trimmed,
+        # lower-cased action name decides; with the NPC server every name
+        # starting with `server` is consumed (handle_trigger_action).
         handled = False
-        if action.startswith(("serverside", "servernpc")):
+        from ..gs2 import parse_csv_tolerant
+        fields = parse_csv_tolerant(action)
+        first = fields[0].strip().lower() if fields else ''
+        if first.startswith('server'):
             handled = await self.server.handle_trigger_action(self, x, y, action)
 
         # Relay to other players on the level (GServer-v2 msgPLI_TRIGGERACTION:
@@ -189,7 +201,8 @@ class CommunicationHandlers:
         relay = getattr(getattr(self.server, 'config', None),
                         'sendplayertriggers', True) is not False
         if self.level and not handled and relay:
-            packet = build_trigger_action(self.id, npc_id, x, y, action)
+            # :1325: the client's bytes behind its id, unchanged.
+            packet = build_relay(PLO.TRIGGERACTION, data, self.id)
             await self.server.broadcast_to_level(self.level.name, packet, exclude={self.id})
 
         # Notify NPC manager

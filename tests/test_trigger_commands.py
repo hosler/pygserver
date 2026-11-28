@@ -53,6 +53,7 @@ def world(tmp_path):
     server.rc_manager = SimpleNamespace(broadcast_chat=AsyncMock())
     player = Player(server, 1, AsyncMock(), MagicMock())
     player.account_name = "tester"
+    player.logged_in = True              # an online game client
     player.nickname = "Tester (Old)"
     player.level = level
     player.send_raw = AsyncMock()
@@ -200,9 +201,14 @@ def test_npc_setpos_emits_exact_xy_bytes(world, x, y, stored_x, stored_y):
 
     run(player._handle_trigger_action(trigger_payload(action)))
 
+    # TriggerCommandHandlers.cpp:290-291 `>> (char)(x * 2.0f)`: writeGChar
+    # wraps to an unsigned char and clamps at 223, so -6 goes out as 0xFF.
+    def gchar(value):
+        return min(value & 0xFF, 223) + 32
+
     expected = (bytes([PLO.NPCPROPS + 32]) + b' "!'
-                + bytes([NPCPROP.X + 32, (int(x * 2) + 32) & 255,
-                         NPCPROP.Y + 32, (int(y * 2) + 32) & 255]) + b"\n")
+                + bytes([NPCPROP.X + 32, gchar(int(x * 2)),
+                         NPCPROP.Y + 32, gchar(int(y * 2))]) + b"\n")
     server.broadcast_to_level.assert_awaited_once_with(level.name, expected)
     assert (npc.x, npc.y) == (stored_x, stored_y)
     server.npc_manager.on_trigger_action.assert_not_awaited()

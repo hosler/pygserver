@@ -42,18 +42,20 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, Deque, Optional, Tuple
+from typing import Callable, Deque, List, Optional, Tuple
 
 from . import collision, level_cache
 
-# NPCMove option bits (NPC.h:244-248). Only five bits are stored; the client's
-# 0x20 / 0x40 are dropped, exactly like the reference's bitset<5>.
+# NPCMove option bits (NPC.h:239-249). Six bits are stored (bitset<6>); 0x40
+# and above are dropped. 32 tests the edges on the side(s) the move goes
+# towards ("GR extension", bc54973f).
 CACHE_NEARBY = 1
 APPEND = 2
 BLOCKCHECK = 4
 INFORM_WHEN_DONE = 8
 APPLY_DIRECTION = 16
-OPTION_MASK = 0x1F
+MOVE_DIR_BLOCKCHECK = 32
+OPTION_MASK = 0x3F
 
 SLICE_MS = 50                   # NPC.cpp:388-391
 SEGMENT_PX = 1024
@@ -257,8 +259,13 @@ def trunc_div(value: int, divisor: int) -> int:
 
 # -- stepping -------------------------------------------------------------------
 
-def _probe_point(npc, potential: Tuple[int, int]) -> Tuple[int, int]:
-    """The pixel a blockcheck move tests for a wall (global frame)."""
+def _probe_points(npc, move: NPCMove,
+                  potential: Tuple[int, int]) -> List[Tuple[int, int]]:
+    """The pixels a checked move tests for a wall (global frame), in the
+    reference's order (NPC.cpp:446-495): the facing side for BLOCKCHECK, and
+    for MOVE_DIR_BLOCKCHECK every side the displacement points at (dy < 0
+    top, dx < 0 left, dy > 0 bottom, dx > 0 right); 0 top-centre, 1
+    left-centre, 3 right-centre, 2 bottom-centre."""
     if collision.npc_is_character(npc):
         ox, oy, width, height = CHARACTER_BOX
         x, y = potential[0] + ox, potential[1] + oy
@@ -266,14 +273,36 @@ def _probe_point(npc, potential: Tuple[int, int]) -> Tuple[int, int]:
         shape = getattr(npc, "shape", None) or (0, 0)
         x, y = potential
         width, height = int(shape[0]), int(shape[1])
-    facing = int(getattr(npc, "direction", 2) or 0) & 3
-    if facing == 0:
-        return x + width // 2, y
-    if facing == 1:
-        return x, y + height // 2
-    if facing == 3:
-        return x + width, y + height // 2
-    return x + width // 2, y + height
+    sides = [False] * 4
+    if move.options & BLOCKCHECK:
+        sides[int(getattr(npc, "direction", 2) or 0) & 3] = True
+    if move.options & MOVE_DIR_BLOCKCHECK:
+        dx = move.destination[0] - move.origin[0]
+        dy = move.destination[1] - move.origin[1]
+        sides[0] = sides[0] or dy < 0
+        sides[1] = sides[1] or dx < 0
+        sides[2] = sides[2] or dy > 0
+        sides[3] = sides[3] or dx > 0
+    points = []
+    for side, wanted in enumerate(sides):
+        if not wanted:
+            continue
+        if side == 0:
+            points.append((x + width // 2, y))
+        elif side == 1:
+            points.append((x, y + height // 2))
+        elif side == 3:
+            points.append((x + width, y + height // 2))
+        else:
+            points.append((x + width // 2, y + height))
+    return points
+
+
+def _probe_point(npc, potential: Tuple[int, int]) -> Tuple[int, int]:
+    """The single BLOCKCHECK probe: the facing side's point."""
+    move = NPCMove(origin=(0, 0), destination=(0, 0), duration_ms=0,
+                   options=BLOCKCHECK)
+    return _probe_points(npc, move, potential)[0]
 
 
 def _start_move(npc, move: NPCMove) -> None:
@@ -325,7 +354,8 @@ def _advance(npc, server, delta_ms: int, budget: int,
         move = queue[0]
         _start_move(npc, move)
         finished = False
-        checked = move.options & BLOCKCHECK and level is not None
+        checked = (move.options & (BLOCKCHECK | MOVE_DIR_BLOCKCHECK)
+                   and level is not None)
         if checked and budget <= 0:
             if not jump_when_spent:
                 break
@@ -342,9 +372,9 @@ def _advance(npc, server, delta_ms: int, budget: int,
                 delta_ms = move.elapsed_ms - move.duration_ms
                 move.elapsed_ms = move.duration_ms
             potential = move.current_position()
-            px, py = _probe_point(npc, potential)
-            if collision.is_on_wall_pixel(server, level, px - origin[0],
-                                          py - origin[1]):
+            if any(collision.is_on_wall_pixel(server, level, px - origin[0],
+                                              py - origin[1])
+                   for px, py in _probe_points(npc, move, potential)):
                 finished = True
                 terminate = True
             else:
@@ -371,6 +401,10 @@ def _advance(npc, server, delta_ms: int, budget: int,
 
     if moved:
         npc._position_check = True
+    if terminate:
+        # NPC.cpp:525-531: a queue ended early stamps X, Y, X2 and Y2, so the
+        # position goes out again even where it did not change.
+        npc._force_position_props = True
     if not queue:
         # The move is over: let clients hear the final position. While it is
         # still running they must NOT get X/Y/X2/Y2, which would cancel their

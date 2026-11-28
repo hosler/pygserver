@@ -4,7 +4,6 @@ import logging
 
 from ..packet_codec import PacketBuilder
 from .core import build_raw_data_announcement
-from reborn_protocol.codec import PacketBuilder as ReferencePacketBuilder
 from ..constants import (
     PLO, NPCPROP, BDPROP
 )
@@ -15,25 +14,17 @@ from typing import Any, Dict, List, Optional, Tuple  # noqa: F401  - kept: origi
 
 logger = logging.getLogger(__name__)
 
-def _item_coordinate(tiles: float) -> int:
-    """Half-tile GCHAR payload of a level-item coordinate: wrapped to an
-    unsigned byte, then capped at 223 (see build_item_add)."""
-    return min(int(tiles * 2) & 0xFF, 223)
-
-
 def build_item_add(x: float, y: float, item_type: int) -> bytes:
     """Build PLO_ITEMADD packet.
 
-    A negative half-tile coordinate wraps to an unsigned byte and is then capped
-    at 223, as the reference's `>> (char)(localPosition.x() / 8)` is
-    (Level.cpp:2430; gs2lib CString::writeGChar takes an unsigned char and caps
-    it, CString.cpp:1717-1722). This module's GCHAR writer only wraps, and a
-    raw value of 234 would encode to 0x0A, the packet terminator, so the cap
-    is applied here.
+    The coordinates are half tiles written as the reference's
+    `>> (char)(localPosition.x() / 8)` (Level.cpp:2447): write_gchar wraps a
+    negative value to an unsigned byte and caps it at 223, like
+    CString::writeGChar, so no coordinate can encode the 0x0A terminator.
     """
     builder = PacketBuilder().write_gchar(PLO.ITEMADD)
-    builder.write_gchar(_item_coordinate(x))
-    builder.write_gchar(_item_coordinate(y))
+    builder.write_gchar(int(x * 2))
+    builder.write_gchar(int(y * 2))
     builder.write_gchar(item_type)
     builder.write_newline()
     return builder.build()
@@ -42,8 +33,8 @@ def build_item_add(x: float, y: float, item_type: int) -> bytes:
 def build_item_del(x: float, y: float) -> bytes:
     """Build PLO_ITEMDEL packet (same coordinate form as PLO_ITEMADD)."""
     builder = PacketBuilder().write_gchar(PLO.ITEMDEL)
-    builder.write_gchar(_item_coordinate(x))
-    builder.write_gchar(_item_coordinate(y))
+    builder.write_gchar(int(x * 2))
+    builder.write_gchar(int(y * 2))
     builder.write_newline()
     return builder.build()
 
@@ -167,31 +158,21 @@ def build_npc_moved(npc_id: int, level_name: str = "", x: float = 0.0,
                     y: float = 0.0) -> bytes:
     """Build PLO_NPCMOVED: an NPC now belongs to `level_name` at local tile
     (x, y) (NPC.cpp:210). Layout: gint3 id, gchar x*2, gchar y*2 (local
-    pixels / 8), level name. Each position byte is written the way the
-    reference's writeGChar does (see `_lane`), so a negative or large position
-    never produces a 0x0A byte that would split the packet stream."""
+    pixels / 8), level name. write_gchar clamps each position byte like the
+    reference's writeGChar, so a negative or large position never produces a
+    0x0A byte that would split the packet stream."""
     builder = PacketBuilder().write_gchar(PLO.NPCMOVED)
     builder.write_gint3(npc_id)
-    builder.write_gchar(_lane(int(x * 2))).write_gchar(_lane(int(y * 2)))
+    builder.write_gchar(int(x * 2)).write_gchar(int(y * 2))
     builder.write_string(level_name)
     builder.write_newline()
     return builder.build()
 
 
-def _lane(value: int) -> int:
-    """One gchar value as the reference writes it: CString::writeGChar takes an
-    unsigned char and clamps it to 223 before the +32 (gs2lib CString.cpp:
-    1519-1524), so a negative int8 becomes 223, never a wrapped 0x0A byte."""
-    return min(int(value) & 0xFF, 223)
-
-
 def _move_ticks_field(ticks: int, options: int) -> bytes:
-    # CString::writeGShort takes an unsigned short, clamps it to 28767 and lets
-    # the low lane carry past 127 (CString.cpp:1526-1541). pygserver's own short
-    # writer wraps instead (0x00 / a stray 0x0A), so the shared reference-exact
-    # writer is used for this field only.
-    return (ReferencePacketBuilder().write_gshort(min(int(ticks) & 0xFFFF, 28767))
-            .write_gchar(_lane(options)).build())
+    # (short)ticks >> (char)options: writeGShort clamps to 28767 and lets the
+    # low lane carry past 127 (gs2lib CString.cpp:1734-1749).
+    return PacketBuilder().write_gshort(ticks).write_gchar(options).build()
 
 
 def build_npc_move2(npc_id: int, moves) -> bytes:
@@ -219,9 +200,9 @@ def build_npc_move(npc_id: int, moves) -> bytes:
     for x, y, dx, dy, ticks, options in moves:
         # C integer division of the int16 pixel values truncates toward zero.
         # (NPC.cpp:533-537, each byte through the clamping gchar writer.)
-        builder.write_gchar(_lane(int(x / 8))).write_gchar(_lane(int(y / 8)))
-        builder.write_gchar(_lane(int(dx / 8) + 100))
-        builder.write_gchar(_lane(int(dy / 8) + 100))
+        builder.write_gchar(int(x / 8)).write_gchar(int(y / 8))
+        builder.write_gchar(int(dx / 8) + 100)
+        builder.write_gchar(int(dy / 8) + 100)
         builder.write_bytes(_move_ticks_field(ticks, options))
     builder.write_newline()
     return builder.build()
@@ -282,7 +263,9 @@ def build_npc_weapon_del(weapon_name: str) -> bytes:
 
 
 def build_npc_weapon_script(header: str, bytecode: bytes) -> bytes:
-    """Build PLO_WEAPONBYTECODE2: [gshort header_len][header CSV][bytecode].
+    """Build PLO_HEADEREDBYTECODE (140, the old PLO_WEAPONBYTECODE2):
+    [gshort header_len][header CSV][bytecode], for weapons and classes
+    (Weapon.cpp:212-213, ScriptClass.cpp:94-95).
 
     Bytecode is binary and routinely contains 0x0a, so this packet must be
     announced with build_raw_data_announcement() - unframed it is truncated at
@@ -304,14 +287,12 @@ def build_load_script_header(header: str) -> bytes:
     return builder.build()
 
 
-def build_load_script_bytecode(header: str, bytecode: bytes) -> bytes:
-    """Build the class-bytecode form of PLO_LOADSCRIPT:
-    [gchar header_len][header CSV][bytecode] (ScriptClass.cpp getClassPacket).
-
-    Like PLO_WEAPONBYTECODE2 this must be sent inside PLO_RAWDATA framing.
-    """
-    builder = PacketBuilder().write_gchar(PLO.LOADSCRIPT)
-    builder.write_gstring(header)
+def build_class_bytecode(class_name: str, bytecode: bytes) -> bytes:
+    """Build PLO_CLASSBYTECODE for clients before 5.07:
+    [gchar name_len][class name][bytecode] (ScriptClass.cpp:96,
+    PlayerClientPackets.cpp:1612). Sent inside PLO_RAWDATA framing."""
+    builder = PacketBuilder().write_gchar(PLO.CLASSBYTECODE)
+    builder.write_gstring(class_name)
     builder.write_bytes(bytecode)
     builder.write_newline()
     return builder.build()
@@ -395,7 +376,8 @@ def build_show_img_player(player_id: int, payload: bytes) -> bytes:
     {GSHORT player_id} then the client's bytes unchanged
     (GServer-v2 msgPLI_SHOWIMGPLAYER, PlayerClientPackets.cpp:816)."""
     builder = PacketBuilder().write_gchar(PLO.SHOWIMGPLAYER).write_gshort(player_id)
-    builder.write_bytes(payload)
+    # `<< (pPacket.text() + 1)` copies a C string: it ends at a zero byte.
+    builder.write_bytes(bytes(payload).split(b"\0", 1)[0])
     builder.write_newline()
     return builder.build()
 

@@ -1,20 +1,21 @@
 """
 pygserver.level_cache - the per-player record of levels left this session
 
-The reference keeps, per client, the time it last LEFT each level
+The reference keeps, per client, the time it last left or saw each level
 (PlayerClient::m_cachedStaticLevels / m_cachedDynamicLevels,
-GServer-v2 server/include/player/PlayerClient.h:63-68,219-220). Despite the
-reference's `lastEnteredTime` name, only leaving writes it
-(PlayerClient::leaveSubLevel, PlayerClient.cpp:1406-1444); entering writes
-nothing. It answers two questions on the next entry:
+GServer-v2 server/include/player/PlayerClient.h:231-232). Despite the
+`lastEnteredTime` name, entering writes nothing: leaving writes both
+(PlayerClient::leaveSubLevel, PlayerClient.cpp:1466-1479), an answered
+PLI_ADJACENTLEVEL writes the static one and PLI_ENTERLEVEL the dynamic one.
+They answer two questions:
 
-- static: "does the client already hold this board?" A level with no record
-  always gets its board (PlayerClient.cpp:1471);
+- static: the cache time a link warp hands on, and on a newmain server
+  whether the board must go regardless (PlayerClient.cpp:1493-1497);
 - dynamic: "what changed since the player left?" NPC props and move-queue
-  entries stamped at or after the leave time go out (Level.cpp:1466-1488).
+  entries stamped at or after that time go out (Level.cpp:1446-1481).
 
-pygserver loads one Level per level file, a gmap segment included, so one
-record keyed by level name serves both. The record lives as long as the
+pygserver loads one Level per level file, a gmap segment included, so both
+records are keyed by level name. The record lives as long as the
 connection (cleared in Player._cleanup, PlayerClient.cpp:184-185) and is reset
 for every player when the level is reloaded (Level.cpp:952-970).
 """
@@ -31,29 +32,63 @@ def clock() -> float:
 
 
 class VisitedLevels:
-    """Level name -> the time the player last left it."""
+    """Level name -> when the player last left or was marked as having seen
+    it, kept twice as the reference keeps it (PlayerClient.h:231-232):
+
+    - static (board, links, signs): written on leave and on an answered
+      PLI_ADJACENTLEVEL (cacheStaticLevelAsSeen, PlayerClientPackets.cpp:1017,
+      1027); read for a link warp's cache time and the newmain board rule;
+    - dynamic (NPCs, board changes): written on leave and by PLI_ENTERLEVEL
+      for the segment and its eight neighbours (cacheDynamicLevelAsSeen,
+      PlayerClientPackets.cpp:1468-1483); read as the NPC cutoff.
+
+    The reference keys the dynamic record by player group as well; pygserver
+    has no group maps, so the one record is the reference's "" group."""
 
     def __init__(self):
-        self._left: Dict[str, float] = {}
+        self._static: Dict[str, float] = {}
+        self._dynamic: Dict[str, float] = {}
 
     def record_leave(self, level_name: str, when: Optional[float] = None) -> float:
+        """leaveSubLevel (PlayerClient.cpp:1466-1479): both records."""
         when = clock() if when is None else when
-        self._left[level_name] = when
+        self._static[level_name] = when
+        self._dynamic[level_name] = when
+        return when
+
+    def record_static(self, level_name: str, when: Optional[float] = None) -> float:
+        when = clock() if when is None else when
+        self._static[level_name] = when
+        return when
+
+    def record_dynamic(self, level_name: str, when: Optional[float] = None) -> float:
+        when = clock() if when is None else when
+        self._dynamic[level_name] = when
         return when
 
     def left_at(self, level_name: str) -> Optional[float]:
-        """When the player last left `level_name`, None if it has not."""
-        return self._left.get(level_name)
+        """The static record (getLevelLastEnteredTime(StaticLevelData*),
+        PlayerClient.cpp:1688-1705), None if there is none."""
+        return self._static.get(level_name)
+
+    static_at = left_at
+
+    def dynamic_at(self, level_name: str) -> Optional[float]:
+        """The dynamic record (getLevelLastEnteredTime(SubLevel*),
+        PlayerClient.cpp:1707-1728)."""
+        return self._dynamic.get(level_name)
 
     def visited(self, level_name: str) -> bool:
-        return level_name in self._left
+        return level_name in self._static
 
     def reset(self, level_name: str) -> None:
-        """Forget one level (resetLevelCache, PlayerClient.cpp:1674-1706)."""
-        self._left.pop(level_name, None)
+        """Forget one level (resetLevelCache, PlayerClient.cpp:1730-1762)."""
+        self._static.pop(level_name, None)
+        self._dynamic.pop(level_name, None)
 
     def clear(self) -> None:
-        self._left.clear()
+        self._static.clear()
+        self._dynamic.clear()
 
 
 def reset_for_all_players(server, level_name: str) -> None:

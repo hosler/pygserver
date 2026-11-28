@@ -9,7 +9,7 @@ from ..attachments import absolute_position, set_attachment
 from ..audience import SEND_TO_ALL_PROPS
 from ..link_sign_touch import run_touches, touches_for_props
 from ..protocol.colors import normalize_colors
-from ..protocol.constants import PLI, PLPROP
+from ..protocol.constants import GRALATS_MAX, PLI, PLPROP, PLPROP_GRALATS2
 from ..protocol.parsers import read_level_warp_axis
 from ..protocol.packets import (
     PacketReader,
@@ -121,9 +121,9 @@ class MovementHandlers:
 
         # Crossing gmap cells: the client reports its new cell with
         # GMAPLEVELX/Y and sends no warp for a level of its map (FourPlay
-        # TClient.cpp:1354-1356); the server records the cell left and sends
-        # the new cell's dynamic data (level_entry.gmap_hop). A client warp
-        # for such a hop is still accepted (client_warp).
+        # TClient.cpp:1354-1356); the server records the cell left
+        # (level_entry.gmap_hop) and sends the new cell's dynamic data when
+        # the client's PLI_ENTERLEVEL arrives.
         map_axes = [(prop, value) for prop, value in props.items()
                     if prop in (PLPROP.GMAPLEVELX, PLPROP.GMAPLEVELY)]
         if map_axes and self.level:
@@ -347,6 +347,18 @@ class MovementHandlers:
         # Corrections go back to the sender only (SETPROP_SENDBACK /
         # SETPROP_RETURN_REVERT, PlayerProps.cpp:149-171).
         corrections = {}
+        # GRALATS (3) and GRALATS2 (83) from the client (PlayerProps.cpp:247-258,
+        # 1118-1129): an equal value is ignored; with the NPC server the change
+        # is refused and the current count sent back (SETPROP_RETURN_REVERT);
+        # without it the count is stored, clamped to 9,999,999 / 999,999,999.
+        for prop, cap in ((PLPROP.RUPEESCOUNT, 9_999_999),
+                          (PLPROP_GRALATS2, GRALATS_MAX)):
+            if prop not in props or props[prop] == self.rupees:
+                continue
+            if getattr(self.server.config, 'serverside', True):
+                corrections[prop] = self.rupees
+            else:
+                self.rupees = max(0, min(int(props[prop]), cap))
         if nickname_adjusted:
             corrections[PLPROP.NICKNAME] = self.nickname
         if carry_reverted:
@@ -374,11 +386,10 @@ class MovementHandlers:
     @handles(PLI.ADJACENTLEVEL)
     async def _handle_adjacent_level(self, data: bytes):
         """PLI_ADJACENTLEVEL: the client asks for a neighbour's static data,
-        its cached mod time first (PlayerClientPackets.cpp:994-1016). The
-        answer is the full static block with the visited rule; the request
-        records nothing, the player stays put and no dynamic data goes out.
-        Links and signs follow the same withholding rule as an entry
-        (PlayerClient.cpp:1495-1500)."""
+        its cached mod time first (PlayerClientPackets.cpp:1001-1030). The
+        answer is the static block, then the level is recorded as seen for
+        the static data (cacheStaticLevelAsSeen, :1017, :1027); the player
+        stays put, no dynamic data and no PLO_SETACTIVELEVEL go out."""
         reader = PacketReader(data)
         cached_time = reader.read_gint5()
         level_name = reader.remaining().decode('latin-1', errors='replace')
@@ -389,3 +400,10 @@ class MovementHandlers:
             logger.debug(f"Adjacent level not served: {level_name}")
             return
         await self.send_static_level_data(level, cached_time)
+        self.visited_levels.record_static(level.name)
+
+    @handles(PLI.ENTERLEVEL)
+    async def _handle_enter_level(self, data: bytes):
+        """PLI_ENTERLEVEL `{46}{GCHAR 1}`: the client has entered its level or
+        gmap segment; the payload is not read (PlayerClientPackets.cpp:1459)."""
+        await self.enter_level_packet()

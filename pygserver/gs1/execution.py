@@ -404,13 +404,14 @@ def _other_form(player, prop_id, value):
 
 
 async def _send_player_props(player, server, dirty):
-    from ..protocol.constants import PLPROP
+    from ..protocol.constants import PLPROP, PLPROP_GRALATS2
     from ..protocol.packets import build_other_player_props
     from ..audience import SEND_TO_ALL_PROPS
     await player.send_props(dirty)
     if server is None:
         server = getattr(player, "server", None)
-    private = {PLPROP.RUPEESCOUNT, PLPROP.ARROWSCOUNT, PLPROP.BOMBSCOUNT}
+    private = {PLPROP.RUPEESCOUNT, PLPROP.ARROWSCOUNT, PLPROP.BOMBSCOUNT,
+               PLPROP_GRALATS2}
     others = {pid: _other_form(player, pid, value)
               for pid, value in dirty.items() if pid not in private}
     if not others or server is None:

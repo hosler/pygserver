@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../reborn-protocol'))
 
@@ -159,14 +161,76 @@ def test_weapon_sleep_resumes_with_parked_player_and_level(tmp_path):
     assert runtime.level is first_level
 
 
-def test_unknown_and_malformed_triggers_are_refused(tmp_path):
+def test_unmatched_server_actions_are_consumed_only_with_the_npc_server(tmp_path):
+    """PlayerClientPackets.cpp:1314-1318: with the NPC server a `server...`
+    action goes to the control NPC (not modelled here) and is not relayed;
+    without it, it is relayed (:1320-1328). An NPC script's triggeraction is
+    never consumed (GS1Commands.cpp:3682-3689)."""
     server, _ = make_server(tmp_path)
     player = FakePlayer(FakeLevel())
 
     assert run(server.handle_trigger_action(
-        player, 0, 0, "serverside,-Missing,ping")) is False
+        player, 0, 0, "serverside,-Missing,ping")) is True
     assert run(server.handle_trigger_action(
-        player, 0, 0, "serverside,giverupees,invalid")) is False
+        player, 0, 0, "serverside,-Missing,ping", from_script=True)) is False
+    server.config.serverside = False
+    assert run(server.handle_trigger_action(
+        player, 0, 0, "serverside,-Missing,ping")) is False
+    assert run(server.handle_trigger_action(player, 0, 0, "serverside")) is False
+
+
+class StatePlayer(FakePlayer):
+    """A client with the state the removed built-ins used to change."""
+
+    def __init__(self, level):
+        super().__init__(level)
+        self.rupees, self.hearts, self.max_hearts = 5, 1.0, 3.0
+        self.weapons = []
+        self.warps = []
+
+    async def warp(self, *args):
+        self.warps.append(args)
+
+    def set_flag(self, name, value):
+        self.flags[name] = value
+
+    def add_weapon(self, name):
+        self.weapons.append(name)
+
+    def remove_weapon(self, name):
+        self.weapons.remove(name)
+
+
+@pytest.mark.parametrize("action,params", [
+    ("warp", "other.nw,10,10"), ("giverupees", "-1000"),
+    ("addweapon", "bow"), ("setflag", "admin,1"),
+])
+def test_former_builtins_change_nothing_and_reach_the_script(tmp_path, action, params):
+    """The reference has no built-in warp/giverupees/addweapon/setflag
+    trigger actions; a weapon of that name handles them in its server-side
+    script, which makes its own checks."""
+    server, weapons = make_server(tmp_path)
+    add_classic_weapon(server, weapons, action,
+                       "if (actionserverside) { setstring this.got,#p(0); }"
+                       "\n//#CLIENTSIDE\n")
+    player = StatePlayer(FakeLevel())
+
+    assert run(server.handle_trigger_action(
+        player, 0, 0, f"serverside,{action},{params}")) is True
+
+    assert (player.rupees, player.hearts, player.weapons, player.flags,
+            player.warps) == (5, 1.0, [], {}, [])
+    runtime = server.gs2_manager.get_weapon(action).server_runtime
+    assert runtime.gs1_scopes["this"]["got"] == params.split(",")[0]
+
+
+@pytest.mark.parametrize("action", ["warp,other.nw,10,10", "giverupees,1000",
+                                    "addweapon,bow", "setflag,admin,1"])
+def test_former_builtins_without_a_handler_change_nothing(tmp_path, action):
+    server, _ = make_server(tmp_path)
+    player = StatePlayer(FakeLevel())
+    assert run(server.handle_trigger_action(player, 0, 0, "serverside," + action)) is True
+    assert (player.rupees, player.weapons, player.flags, player.warps) == (5, [], {}, [])
 
 
 def test_trigger_action_requires_strict_containment(tmp_path):

@@ -10,6 +10,7 @@ from ..protocol.packets import (
     PacketReader, build_baddy_props, build_default_weapon,
     build_npc_props,
 )
+from ..protocol.packet_codec import int8
 from ..text_safety import has_control_chars, sanitize_value, strip_control_chars
 from .registry import handles
 
@@ -152,8 +153,10 @@ class EntityHandlers:
         reader = PacketReader(data)
         if len(data) >= 4:
             baddy_id = reader.read_gchar()
-            hurt_dx = reader.read_gchar_signed() - 64  # noqa: F841 (parsed, unused - see docstring)
-            hurt_dy = reader.read_gchar_signed() - 64  # noqa: F841
+            # PropertyHurtDxDy::deserialize (PropertySerializers.h:651-658):
+            # int8_t(readGChar() - MidPoint), so 0..128 recenters to -64..64.
+            hurt_dx = int8(reader.read_gchar_signed() - 64)  # noqa: F841 (parsed, unused - see docstring)
+            hurt_dy = int8(reader.read_gchar_signed() - 64)  # noqa: F841
             damage = reader.read_gchar()
         else:
             logger.debug(
@@ -169,7 +172,8 @@ class EntityHandlers:
     @handles(PLI.BADDYADD)
     async def _handle_baddy_add(self, data: bytes):
         """Handle {x*2}{y*2}{type}{power in half-hearts}{image=rest}."""
-        if not self.level:
+        # PlayerClientPackets.cpp:554: no level, or fewer than four bytes.
+        if not self.level or len(data) < 4:
             return
 
         reader = PacketReader(data)
@@ -188,6 +192,12 @@ class EntityHandlers:
 
         if hasattr(self.server, 'baddy_manager'):
             from ..baddy import BaddyType
+            # Divergence: LevelBaddy.cpp:76 means to fall back to type 0, but
+            # it assigns to the constructor parameter (which shadows the
+            # member) and tests `>` rather than `>=`, so the reference keeps
+            # the unknown type. pygserver falls back to type 0 on purpose.
+            if baddy_type not in BaddyType._value2member_map_:
+                baddy_type = 0
             baddy = await self.server.baddy_manager.add_baddy(
                 self.level, x, y, BaddyType(baddy_type),
                 respawn_enabled=False,
@@ -283,7 +293,7 @@ class EntityHandlers:
             self.add_weapon(name)
             await self.send_raw(build_default_weapon(item_id))
             return
-        npc = self.server.npc_manager.get_npc(reader.read_gint3())
+        npc = self.server.npc_manager.get_npc(reader.read_unsigned_gint3())
         if npc is None or npc.level is None or manager is None:
             return
         # NPC.cpp:2120-2144 extracts the first literal toweapons argument.
@@ -322,7 +332,7 @@ class EntityHandlers:
         if getattr(self.server.config, 'serverside', True):
             return
         reader = PacketReader(data)
-        npc = self.server.npc_manager.get_npc(reader.read_gint3())
+        npc = self.server.npc_manager.get_npc(reader.read_unsigned_gint3())
         # getLevel() is the gmap for every cell of it (PlayerClientPackets.cpp:207).
         if (npc is None or npc.level is None or self.level is None or
                 not (npc.level is self.level
@@ -364,7 +374,7 @@ class EntityHandlers:
         # PlayerClientPackets.cpp:783-794: no level, ownership or staff test.
         if getattr(self.server.config, 'serverside', True):
             return
-        npc = self.server.npc_manager.get_npc(PacketReader(data).read_gint3())
+        npc = self.server.npc_manager.get_npc(PacketReader(data).read_unsigned_gint3())
         if npc is None:
             return
         # Server::deleteNPC (Server.cpp:1622-1636): the gmap's name, PLO_NPCDEL

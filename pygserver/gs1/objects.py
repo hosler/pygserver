@@ -144,6 +144,10 @@ def sanitize(host, target, attr, value):
         return DROP if wrapped is None else wrapped
     if attr in _COORD_ATTRS:
         low, high, integral = 0.0, coordinate_limit(host, target), False
+    elif attr == "rupees" and not hasattr(target, "move_queue"):
+        # Player `rupees` / `gralats` setter (Player.cpp:1416-1430): floored,
+        # clamped to 0..999,999,999.
+        low, high, integral = 0, 999_999_999, True
     else:
         limits = _LIMITS.get(attr)
         if limits is None:
@@ -209,7 +213,12 @@ def player_wire_props(player, attr, table):
     wire = table.get(attr)
     if wire is not None:
         prop_id, enc = wire
-        return {prop_id: enc(getattr(player, attr))}
+        props = {prop_id: enc(getattr(player, attr))}
+        if attr == "rupees":
+            # Player.cpp:1424-1426: the setter marks GRALATS and GRALATS2.
+            from ..protocol.constants import PLPROP_GRALATS2
+            props[PLPROP_GRALATS2] = props[prop_id]
+        return props
     return {}
 
 

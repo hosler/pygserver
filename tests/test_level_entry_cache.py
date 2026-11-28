@@ -2,12 +2,12 @@
 generation): the level mod time, the per-player visited record, the static
 data skip rule, NPC deltas on re-entry and gmap hops by client props.
 
-Reference: GServer-v2 server/src/player/PlayerClient.cpp (warp :1203-1275,
-enterLevel :1277-1350, leaveLevel :1352-1404, leaveSubLevel :1406-1444,
-sendStaticLevelData :1446-1522, sendDynamicLevelData :1524-1605),
-player/packets/PlayerClientPackets.cpp (msgPLI_LEVELWARP :52-102,
-msgPLI_ADJACENTLEVEL :994-1016) and player/PlayerProps.cpp (GMAPLEVELX/Y
-:905-973).
+Reference (upstream 4182ea83): GServer-v2 server/src/player/PlayerClient.cpp
+(warp :1215-1314, enterLevel :1316-1368, enterSubLevel :1370-1410, leaveLevel
+:1412-1464, leaveSubLevel :1466-1479, sendStaticLevelData :1481-1578,
+sendDynamicLevelData :1580-1661), player/packets/PlayerClientPackets.cpp
+(msgPLI_LEVELWARP :52-114, msgPLI_ADJACENTLEVEL :1001-1030, msgPLI_ENTERLEVEL
+:1459-1491) and player/PlayerProps.cpp (GMAPLEVELX/Y :906-934).
 """
 
 import asyncio
@@ -213,35 +213,60 @@ def revisit(server, player):
     player.send_raw.reset_mock()
 
 
-S_FULL = [PLO.LEVELNAME, PLO.BOARDPACKET, PLO.LEVELMODTIME, PLO.LEVELNAME, PLO.ISLEADER]
-S_SKIP = [PLO.LEVELNAME, PLO.LEVELBOARD, PLO.LEVELMODTIME, PLO.LEVELNAME, PLO.ISLEADER]
-D_EMPTY = [PLO.GHOSTICON, PLO.ISLEADER, PLO.SETACTIVELEVEL]
+# A plain level's static block: no trailing level name since 042b7c8f
+# (PlayerClient.cpp:1566-1572 only re-points a gmap sub-level).
+S_FULL = [PLO.LEVELNAME, PLO.BOARDPACKET, PLO.LEVELMODTIME, PLO.ISLEADER]
+S_SKIP = [PLO.LEVELNAME, PLO.LEVELBOARD, PLO.LEVELMODTIME, PLO.ISLEADER]
+# The dynamic block ends with the NPCs; PLO_SETACTIVELEVEL only frames a
+# carried NPC (PlayerClient.cpp:1610-1613).
+D_EMPTY = [PLO.GHOSTICON, PLO.ISLEADER]
+# enterLevel sends the dynamic data, then enterSubLevel sends it again
+# (PlayerClient.cpp:1342, 1359 -> 1376).
+D_ENTRY = D_EMPTY + D_EMPTY
 
 
-@pytest.mark.parametrize("client_time", [0, MOD_TIME, MOD_TIME + 100])
-def test_c_first_visit_always_gets_the_board(tmp_path, clock, client_time):
-    """Case (a) / fact 2: with no record the client's time is ignored
-    (PlayerClient.cpp:1471 `!visited ||`). Mutation: testing only the time
-    (`client < level`) drops the board for an equal or newer time and fails."""
+@pytest.mark.parametrize("client_time,static", [
+    (0, S_FULL), (MOD_TIME, []), (MOD_TIME + 100, S_SKIP)])
+def test_c_the_client_time_decides_even_on_a_first_visit(tmp_path, clock,
+                                                         client_time, static):
+    """Since 042b7c8f the record no longer matters to a modern server: an
+    equal time sends no static data at all (PlayerClient.cpp:1500), a newer
+    one the empty board (:1518, :1542-1543), an older one the board.
+    Mutation: keeping the old `!visited ||` rule sends the board for all
+    three."""
     server = two_levels(tmp_path)
     player = loaded_player(server)
     run(player.warp("b.nw", 30, 30))
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.LEVELWARPMOD, warp_mod(client_time, 30, 30, "a.nw")))
-    assert ids(player) == S_FULL + D_EMPTY
+    assert ids(player) == static + D_ENTRY
 
 
-def test_c_revisit_with_an_equal_time_skips_the_board(tmp_path, clock):
-    """Case (b): visited and not older gives the empty PLO_LEVELBOARD in
-    place of the board (PlayerClient.cpp:1507-1510). Mutation: ignoring the
-    record (always full) fails."""
+@pytest.mark.parametrize("client_time", [MOD_TIME, MOD_TIME + 100])
+def test_c_newmain_sends_the_board_to_a_level_not_yet_left(tmp_path, clock, client_time):
+    """01072bbc: on a newmain server a level the player has no record of
+    gets the board whatever the client's time (animated tiles,
+    PlayerClient.cpp:1493-1497); after a leave the time decides again."""
+    server = two_levels(tmp_path, generation="newmain")
+    player = loaded_player(server)
+    run(player.warp("b.nw", 30, 30))
+    player.send_raw.reset_mock()
+    run(player._dispatch_packet(PLI.LEVELWARPMOD, warp_mod(client_time, 30, 30, "a.nw")))
+    assert ids(player) == S_FULL + D_ENTRY
+    revisit(server, player)
+    run(player._dispatch_packet(PLI.LEVELWARPMOD, warp_mod(client_time, 30, 30, "a.nw")))
+    assert ids(player)[:4] != S_FULL
+
+
+def test_c_revisit_with_an_equal_time_sends_no_static_data(tmp_path, clock):
+    """Case (b): a loaded client naming the level's own time gets nothing
+    of the static block (PlayerClient.cpp:1500). Mutation: sending the skip
+    block (the pre-042b7c8f rule) fails."""
     server = two_levels(tmp_path)
     player = loaded_player(server)
     revisit(server, player)
     run(player._dispatch_packet(PLI.LEVELWARPMOD, warp_mod(MOD_TIME, 30, 30, "a.nw")))
-    assert ids(player) == S_SKIP + D_EMPTY
-    [(_, modtime)] = [p for p in sent(player) if p[0] == PLO.LEVELMODTIME]
-    assert PacketReader(modtime).read_gint5() == MOD_TIME
+    assert ids(player) == D_ENTRY
 
 
 def test_c_revisit_with_an_older_time_gets_the_board(tmp_path, clock):
@@ -250,25 +275,30 @@ def test_c_revisit_with_an_older_time_gets_the_board(tmp_path, clock):
     player = loaded_player(server)
     revisit(server, player)
     run(player._dispatch_packet(PLI.LEVELWARPMOD, warp_mod(MOD_TIME - 1, 30, 30, "a.nw")))
-    assert ids(player) == S_FULL + D_EMPTY
+    assert ids(player) == S_FULL + D_ENTRY
 
 
 def test_c_revisit_with_a_newer_time_is_treated_as_equal(tmp_path, clock):
-    """Case (c'): the test is `<`, not `!=`. Mutation: `!=` fails."""
+    """Case (c'): the board test is `<`, not `!=`, so a newer time gets the
+    empty board (:1518, :1542-1543). Mutation: `!=` fails."""
     server = two_levels(tmp_path)
     player = loaded_player(server)
     revisit(server, player)
     run(player._dispatch_packet(PLI.LEVELWARPMOD, warp_mod(MOD_TIME + 1, 30, 30, "a.nw")))
-    assert ids(player) == S_SKIP + D_EMPTY
+    assert ids(player) == S_SKIP + D_ENTRY
+    [(_, modtime)] = [p for p in sent(player) if p[0] == PLO.LEVELMODTIME]
+    assert PacketReader(modtime).read_gint5() == MOD_TIME
 
 
-def test_c_revisit_by_a_plain_warp_counts_as_equal(tmp_path, clock):
-    """Case (d) / fact 2: no time becomes the level's own (:1454)."""
+def test_c_revisit_by_a_plain_warp_gets_the_board(tmp_path, clock):
+    """Case (d): f98c1d55 dropped the substitution of the level's own time
+    for a missing one, so a warp without a cache time always gets the board
+    (:1518). Mutation: substituting the level time skips it."""
     server = two_levels(tmp_path)
     player = loaded_player(server)
     revisit(server, player)
     run(player._dispatch_packet(PLI.LEVELWARP, warp_plain(30, 30, "a.nw")))
-    assert ids(player) == S_SKIP + D_EMPTY
+    assert ids(player) == S_FULL + D_ENTRY
 
 
 def test_c_mod_time_zero_resends_the_board_on_a_revisit(tmp_path, clock):
@@ -277,7 +307,7 @@ def test_c_mod_time_zero_resends_the_board_on_a_revisit(tmp_path, clock):
     player = loaded_player(server)
     revisit(server, player)
     run(player._dispatch_packet(PLI.LEVELWARPMOD, warp_mod(0, 30, 30, "a.nw")))
-    assert ids(player) == S_FULL + D_EMPTY
+    assert ids(player) == S_FULL + D_ENTRY
 
 
 def test_c_a_client_warp_to_a_plain_level_sends_no_player_warp(tmp_path, clock):
@@ -295,38 +325,40 @@ def test_c_a_client_warp_to_a_plain_level_sends_no_player_warp(tmp_path, clock):
 
 def test_c_a_server_warp_sends_player_warp_before_the_level(tmp_path, clock):
     """Fact 3: PlayerClient::warp sends PLO_PLAYERWARP, then enters
-    (PlayerClient.cpp:1261-1274). A server warp has no cached time, so a
-    revisit skips the board like a plain warp."""
+    (PlayerClient.cpp:1309-1313). A server warp has no cached time, so even a
+    revisit gets the board."""
     server = two_levels(tmp_path)
     player = loaded_player(server)
     revisit(server, player)
     run(player.warp("a.nw", 10, 12))
-    assert ids(player) == [PLO.PLAYERWARP] + S_SKIP + D_EMPTY
+    assert ids(player) == [PLO.PLAYERWARP] + S_FULL + D_ENTRY
     body = sent(player)[0][1]
     assert body == bytes([20 + 32, 24 + 32]) + b"a.nw"
 
 
 def test_c_first_load_sends_a_blank_board_first_and_the_z_prop(tmp_path, clock):
     """Before the login is done: an empty PLO_LEVELBOARD before the board
-    (:1465-1466) and PLO_PLAYERPROPS {Z} after the entry (:1314-1317)."""
+    (:1512-1513) and PLO_PLAYERPROPS {Z} between the two dynamic blocks
+    (:1352-1359)."""
     server = two_levels(tmp_path)
     player = make_player(server)
     run(player.warp("a.nw", 30, 30))
     assert ids(player) == ([PLO.PLAYERWARP, PLO.LEVELNAME, PLO.LEVELBOARD, PLO.BOARDPACKET,
-                            PLO.LEVELMODTIME, PLO.LEVELNAME, PLO.ISLEADER]
-                           + D_EMPTY + [PLO.PLAYERPROPS])
+                            PLO.LEVELMODTIME, PLO.ISLEADER]
+                           + D_EMPTY + [PLO.PLAYERPROPS] + D_EMPTY)
 
 
 def test_c_chests_go_out_even_when_the_board_is_skipped(tmp_path, clock):
-    """Chests are always sent (:1503-1505), before the empty board."""
+    """Chests are always sent (:1559-1561), after the empty board (:1542-1543)."""
     server = two_levels(tmp_path)
     from pygserver.protocol.constants import LevelItemType
     server.item_manager.add_chest(server.world.get_level("a.nw"), 5, 6,
                                   LevelItemType.GREENRUPEE)
     player = loaded_player(server)
     revisit(server, player)
-    run(player._dispatch_packet(PLI.LEVELWARP, warp_plain(30, 30, "a.nw")))
-    assert ids(player)[:3] == [PLO.LEVELNAME, PLO.LEVELCHEST, PLO.LEVELBOARD]
+    run(player._dispatch_packet(PLI.LEVELWARPMOD, warp_mod(MOD_TIME + 1, 30, 30, "a.nw")))
+    assert ids(player)[:4] == [PLO.LEVELNAME, PLO.LEVELBOARD, PLO.LEVELCHEST,
+                               PLO.LEVELMODTIME]
 
 
 def test_c_the_same_level_only_moves_the_player(tmp_path, clock):
@@ -342,22 +374,27 @@ def test_c_the_same_level_only_moves_the_player(tmp_path, clock):
     assert player.x == 10 and player.visited_levels.left_at("a.nw") is None
 
 
-def test_c_adjacent_level_honours_the_record_and_writes_nothing(tmp_path, clock):
-    """PLI_ADJACENTLEVEL answers with the static block under the visited
-    rule and does not write the record (PlayerClientPackets.cpp:994-1016)."""
+def test_c_adjacent_level_answers_by_the_time_and_records_the_static_data(tmp_path, clock):
+    """PLI_ADJACENTLEVEL answers with the static block, then records the level
+    as seen for the static data only (cacheStaticLevelAsSeen,
+    PlayerClientPackets.cpp:1027, 3f11bb8c); no dynamic data, and no
+    PLO_SETACTIVELEVEL (042b7c8f). An equal time sends nothing."""
     server = two_levels(tmp_path)
     player = loaded_player(server)
     run(player.warp("b.nw", 30, 30))
-    payload = PacketBuilder().write_gint5(MOD_TIME).write_bytes(b"a.nw").build()
+    clock.now = 5040.0
+    older = PacketBuilder().write_gint5(MOD_TIME - 1).write_bytes(b"a.nw").build()
     player.send_raw.reset_mock()
-    run(player._dispatch_packet(PLI.ADJACENTLEVEL, payload))
-    assert ids(player) == S_FULL                     # never left a.nw: board
-    assert not player.visited_levels.visited("a.nw")
-    revisit(server, player)
-    run(player._dispatch_packet(PLI.ADJACENTLEVEL, payload))
-    assert ids(player) == S_SKIP
+    run(player._dispatch_packet(PLI.ADJACENTLEVEL, older))
+    assert ids(player) == S_FULL
     names = [body for packet_id, body in sent(player) if packet_id == PLO.LEVELNAME]
-    assert names == [b"a.nw", b"b.nw"]
+    assert names == [b"a.nw"]
+    assert player.visited_levels.left_at("a.nw") == 5040.0
+    assert player.visited_levels.dynamic_at("a.nw") is None
+    equal = PacketBuilder().write_gint5(MOD_TIME).write_bytes(b"a.nw").build()
+    player.send_raw.reset_mock()
+    run(player._dispatch_packet(PLI.ADJACENTLEVEL, equal))
+    assert ids(player) == []
 
 
 def test_c_leaving_tells_both_sides(tmp_path, clock):
@@ -392,17 +429,24 @@ def gmap_world(tmp_path, **options):
 def test_c_a_client_warp_into_a_gmap_sends_the_segment_twice(tmp_path, clock):
     """PLI_LEVELWARP to a gmap segment from outside: its static data first,
     then PLO_PLAYERWARP2 naming the gmap, then the entry, whose static block
-    runs again (PlayerClientPackets.cpp:77-82, PlayerClient.cpp:1251-1259)."""
+    runs again (PlayerClientPackets.cpp:79-87, PlayerClient.cpp:1282-1313).
+    A gmap sub-level's block ends with the player's level name and an empty
+    board (:1566-1572); no PLO_ISLEADER on a gmap (:1672)."""
     server = gmap_world(tmp_path)
     player = loaded_player(server)
     run(player.warp("a.nw", 30, 30))
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.LEVELWARP, warp_plain(10, 12, "c1.nw")))
     packets = sent(player)
-    assert ids(player) == (S_FULL + [PLO.PLAYERWARP2] + S_FULL + D_EMPTY)
+    first = [PLO.LEVELNAME, PLO.BOARDPACKET, PLO.LEVELMODTIME, PLO.LEVELNAME,
+             PLO.LEVELBOARD, PLO.ISLEADER]
+    entry = [PLO.LEVELNAME, PLO.BOARDPACKET, PLO.LEVELMODTIME, PLO.LEVELNAME,
+             PLO.LEVELBOARD]
+    assert ids(player) == (first + [PLO.PLAYERWARP2] + entry
+                           + [PLO.GHOSTICON, PLO.GHOSTICON])
     names = [body for packet_id, body in packets if packet_id == PLO.LEVELNAME]
     assert names == [b"c1.nw", b"a.nw", b"c1.nw", b"m.gmap"]
-    warp2 = packets[len(S_FULL)][1]
+    warp2 = packets[len(first)][1]
     # Z is PropertyTileCoordinateZ: tiles + 50 (restated: was a bare 0).
     assert warp2 == bytes([20 + 32, 24 + 32, 50 + 32, 1 + 32, 0 + 32]) + b"m.gmap"
 
@@ -415,7 +459,7 @@ def test_c_gmap_warp_carries_the_players_real_z(tmp_path, clock):
     player.z = 2.0
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.LEVELWARP, warp_plain(10, 12, "c1.nw")))
-    warp2 = sent(player)[len(S_FULL)][1]
+    warp2 = sent(player)[6][1]
     assert warp2[2] == 52 + 32
     # A Z outside -50..170 tiles is "unset": -51 + 50 = -1, byte 31.
     other = loaded_player(server, 2)
@@ -423,7 +467,7 @@ def test_c_gmap_warp_carries_the_players_real_z(tmp_path, clock):
     other.z = 500.0
     other.send_raw.reset_mock()
     run(other._dispatch_packet(PLI.LEVELWARP, warp_plain(10, 12, "c1.nw")))
-    assert sent(other)[len(S_FULL)][1][2] == 31
+    assert sent(other)[6][1][2] == 31
 
 
 def test_c_a_reloaded_level_is_a_first_visit_again(tmp_path, clock):
@@ -437,10 +481,11 @@ def test_c_a_reloaded_level_is_a_first_visit_again(tmp_path, clock):
     occupant.send_raw.reset_mock()
     run(server.world.reload_level("a.nw"))
     run(server.resend_level("a.nw"))
-    assert ids(occupant)[ids(occupant).index(PLO.PLAYERWARP):][:6] == [PLO.PLAYERWARP] + S_FULL
+    assert ids(occupant)[ids(occupant).index(PLO.PLAYERWARP):][:5] == [PLO.PLAYERWARP] + S_FULL
     away.send_raw.reset_mock()
     run(away._dispatch_packet(PLI.LEVELWARP, warp_plain(30, 30, "a.nw")))
-    assert ids(away)[:4] == S_FULL[:4]          # board again; not the leader
+    assert ids(away)[:3] == S_FULL[:3]          # board again; not the leader
+    assert PLO.ISLEADER not in ids(away)[:4]
 
 
 # -- D. NPC dynamic data on re-entry -----------------------------------------------------
@@ -482,25 +527,27 @@ def away_and_back(server, player, clock, change=None):
 
 
 def test_d_first_visit_sends_every_prop(tmp_path, clock):
-    """since = nullopt: all set props (Level.cpp:1477, NPC.cpp:1777-1820)."""
+    """since = nullopt: all set props (Level.cpp:1446-1481, NPC.cpp:1777-1820),
+    once per dynamic block of the entry (PlayerClient.cpp:1342, 1376)."""
     server = two_levels(tmp_path)
     npc = place_npc(server, "a.nw", message="hello")
     player = loaded_player(server)
     run(player.warp("a.nw", 30, 30))
-    assert npc_props_sent(player) == [npc.build_props_packet()[1:-1]]
+    assert npc_props_sent(player) == [npc.build_props_packet()[1:-1]] * 2
 
 
 def test_d_an_unchanged_npc_sends_nothing_on_return(tmp_path, clock):
     """Props stamped before the player left are not sent again (`modTime >=
     since`, NPC.cpp:1789). Mutation: sending the full props on every entry
-    fails. The NPC block is still framed by PLO_SETACTIVELEVEL."""
+    fails. PLO_SETACTIVELEVEL still names the NPC's level before it
+    (Level.cpp:1468-1472), and nothing names the player's after."""
     server = two_levels(tmp_path)
     place_npc(server, "a.nw")
     player = loaded_player(server)
     away_and_back(server, player, clock)
     assert npc_props_sent(player) == []
-    assert ids(player) == S_SKIP + [PLO.GHOSTICON, PLO.ISLEADER,
-                                    PLO.SETACTIVELEVEL, PLO.SETACTIVELEVEL]
+    assert ids(player) == S_FULL + [PLO.GHOSTICON, PLO.ISLEADER,
+                                    PLO.SETACTIVELEVEL] * 2
 
 
 def test_d_a_prop_changed_while_away_is_the_only_one_sent(tmp_path, clock):
@@ -509,7 +556,7 @@ def test_d_a_prop_changed_while_away_is_the_only_one_sent(tmp_path, clock):
     player = loaded_player(server)
     away_and_back(server, player, clock, lambda: setattr(npc, "message", "back soon"))
     assert npc_props_sent(player) == [
-        build_npc_props(npc.id, {NPCPROP.MESSAGE: "back soon"})[1:-1]]
+        build_npc_props(npc.id, {NPCPROP.MESSAGE: "back soon"})[1:-1]] * 2
 
 
 def test_d_a_prop_cleared_while_away_goes_out_empty(tmp_path, clock):
@@ -519,7 +566,7 @@ def test_d_a_prop_cleared_while_away_goes_out_empty(tmp_path, clock):
     player = loaded_player(server)
     away_and_back(server, player, clock, lambda: setattr(npc, "message", ""))
     assert npc_props_sent(player) == [
-        build_npc_props(npc.id, {NPCPROP.MESSAGE: ""})[1:-1]]
+        build_npc_props(npc.id, {NPCPROP.MESSAGE: ""})[1:-1]] * 2
 
 
 def test_d_an_npc_added_while_away_arrives_whole(tmp_path, clock):
@@ -528,7 +575,7 @@ def test_d_an_npc_added_while_away_arrives_whole(tmp_path, clock):
     added = []
     away_and_back(server, player, clock,
                   lambda: added.append(place_npc(server, "a.nw", message="new")))
-    assert npc_props_sent(player) == [added[0].build_props_packet()[1:-1]]
+    assert npc_props_sent(player) == [added[0].build_props_packet()[1:-1]] * 2
 
 
 def test_d_an_npc_moved_in_while_away_arrives_whole(tmp_path, clock):
@@ -540,7 +587,7 @@ def test_d_an_npc_moved_in_while_away_arrives_whole(tmp_path, clock):
     player = loaded_player(server)
     away_and_back(server, player, clock,
                   lambda: run(server.npc_manager.warp_npc(npc, "a.nw", 5.0, 5.0)))
-    assert npc_props_sent(player) == [npc.build_props_packet()[1:-1]]
+    assert npc_props_sent(player) == [npc.build_props_packet()[1:-1]] * 2
 
 
 def test_d_an_npc_moving_away_is_announced_to_every_player(tmp_path, clock):
@@ -607,7 +654,7 @@ def test_d_move_queue_entries_since_the_leave(tmp_path, clock):
     run(npc_motion.send_unsent_moves(npc, server, []))
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.LEVELWARP, warp_plain(30, 30, "a.nw")))
-    assert ids(player).count(PLO.MOVE2) == 1
+    assert ids(player).count(PLO.MOVE2) == 2        # one per dynamic block
 
 
 def test_d_bytecode_follows_only_a_props_packet(tmp_path, clock):
@@ -632,7 +679,9 @@ def test_d_show_images_reset_then_only_what_changed(tmp_path, clock):
     npc.showimgs = {0: {0: "a.png", 1: 10}, 1: {0: "b.png", 1: 20}}
     player = loaded_player(server)
     away_and_back(server, player, clock, lambda: npc.showimgs[1].__setitem__(1, 30))
-    [body] = [body for packet_id, body in sent(player) if packet_id == PLO.SHOWIMGNPC]
+    bodies = [body for packet_id, body in sent(player) if packet_id == PLO.SHOWIMGNPC]
+    assert len(bodies) == 2 and bodies[0] == bodies[1]
+    body = bodies[0]
     expected = (PacketBuilder().write_gint3(npc.id).write_gchar(9)
                 .write_gchar(10).write_gchar(11).write_gchar(1).write_gchar(30).build())
     assert body == expected
@@ -657,11 +706,10 @@ def on_cell(server, player, name="c0.nw"):
     player.send_raw.reset_mock()
 
 
-def test_e_a_hop_records_the_old_cell_and_sends_only_dynamic_data(tmp_path, clock):
-    """Fact 5: GMAPLEVELX from the client runs leaveSubLevel(old) and
-    sendDynamicLevelData for the new cell (PlayerProps.cpp:917-926): no
-    static data, no PLO_LEVELMODTIME, no leave or enter. Mutation: treating
-    the hop as a level entry sends LEVELNAME/LEVELMODTIME and fails."""
+def test_e_a_hop_records_the_old_cell_and_sends_nothing(tmp_path, clock):
+    """Fact 5 (042b7c8f): GMAPLEVELX from the client runs leaveSubLevel(old)
+    and stores the map position, nothing more (PlayerProps.cpp:906-919).
+    Mutation: sending the dynamic data from the setter fails."""
     server = gmap_world(tmp_path)
     player = loaded_player(server)
     on_cell(server, player)
@@ -669,10 +717,26 @@ def test_e_a_hop_records_the_old_cell_and_sends_only_dynamic_data(tmp_path, cloc
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=1)))
     assert player.level.name == "c1.nw"
     assert player.visited_levels.left_at("c0.nw") == 5050.0
+    assert player.visited_levels.dynamic_at("c0.nw") == 5050.0
     assert not player.visited_levels.visited("c1.nw")
-    assert ids(player) == D_EMPTY
-    # The block closes with the gmap's name (PlayerClient.cpp:1555).
-    assert sent(player)[-1] == (PLO.SETACTIVELEVEL, b"m.gmap")
+    assert ids(player) == []
+
+
+def test_e_enter_level_sends_the_cell_and_marks_the_neighbours(tmp_path, clock):
+    """PLI_ENTERLEVEL (PlayerClientPackets.cpp:1459-1491): enterSubLevel on
+    the player's cell (dynamic data, no PLO_ISLEADER on a gmap, :1672), then
+    the cell and its eight neighbours are recorded as seen for the dynamic
+    data. Mutation: not marking the neighbours leaves c3 without a record."""
+    server = gmap_world(tmp_path)
+    player = loaded_player(server)
+    on_cell(server, player)
+    run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=1)))
+    clock.now = 5060.0
+    run(player._dispatch_packet(PLI.ENTERLEVEL, b"!"))
+    assert ids(player) == [PLO.GHOSTICON]
+    for name in ("c0.nw", "c1.nw", "c2.nw", "c3.nw"):
+        assert player.visited_levels.dynamic_at(name) == 5060.0
+    assert not player.visited_levels.visited("c3.nw")      # static: untouched
 
 
 def test_e_a_diagonal_hop_marks_the_cell_in_between(tmp_path, clock):
@@ -685,13 +749,14 @@ def test_e_a_diagonal_hop_marks_the_cell_in_between(tmp_path, clock):
     assert player.level.name == "c3.nw"
     assert player.visited_levels.visited("c0.nw")
     assert player.visited_levels.visited("c1.nw")
-    assert ids(player) == D_EMPTY + D_EMPTY
+    assert ids(player) == []
 
 
 def test_e_board_changes_go_out_on_every_hop(tmp_path, clock):
-    """Fact 4: a v6 client gets every board change on every entry and hop,
+    """Fact 4: a v6 client gets every board change on every dynamic send,
     with no time filter (Level.cpp:483-530; the `>= since` test exists only
-    in the unused style 2). Mutation: filtering by the leave time fails."""
+    in the unused style 2); on a hop that send follows PLI_ENTERLEVEL.
+    Mutation: filtering by the leave time fails."""
     server = gmap_world(tmp_path)
     player = loaded_player(server)
     clock.now = 4000.0
@@ -701,19 +766,21 @@ def test_e_board_changes_go_out_on_every_hop(tmp_path, clock):
     clock.now = 5000.0
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=1)))
+    run(player._dispatch_packet(PLI.ENTERLEVEL, b"!"))
     assert ids(player).count(PLO.BOARDMODIFY2) == 1
 
 
 def test_e_an_unchanged_cell_is_ignored_and_a_bad_one_reverted(tmp_path, clock):
-    """IGNORE when equal; REVERT (sent back) off a gmap or outside the map
-    (PlayerProps.cpp:908-915)."""
+    """IGNORE when equal; REVERT (sent back) off a gmap; a value outside the
+    map is clamped into it (PlayerProps.cpp:906-919, clampMapPositionToLevel)."""
     server = gmap_world(tmp_path)
     player = loaded_player(server)
     on_cell(server, player)
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=0)))
     assert ids(player) == [] and player.level.name == "c0.nw"
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=5)))
-    assert sent(player) == [(PLO.PLAYERPROPS, build_player_props({PLPROP.GMAPLEVELX: 0})[1:-1])]
+    assert ids(player) == [] and player.level.name == "c1.nw"
+    run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=0)))
     run(player.warp("a.nw", 30, 30))
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=1)))
@@ -722,33 +789,45 @@ def test_e_an_unchanged_cell_is_ignored_and_a_bad_one_reverted(tmp_path, clock):
 
 
 def test_e_npcs_of_the_new_cell_come_as_deltas(tmp_path, clock):
-    """The dynamic data of a hop uses the new cell's leave time (:1534)."""
+    """The dynamic data after a hop uses the entered cell's record, raised
+    per NPC to the record of the NPC's own cell (Level.cpp:1459-1465)."""
     server = gmap_world(tmp_path)
     npc = place_npc(server, "c1.nw")
-    player = loaded_player(server)
-    on_cell(server, player)
+    player = loaded_player(server, 3)
+    run(player.warp("a.nw", 30, 30))
+    run(player.warp("c0.nw", 30, 30))
+    assert npc_props_sent(player)                            # in the 3x3
     clock.now = 5010.0
-    run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=1)))
+    player.send_raw.reset_mock()
+    run(player._dispatch_packet(PLI.ENTERLEVEL, b"!"))
     assert npc_props_sent(player) == [npc.build_props_packet()[1:-1]]
     clock.now = 5020.0
-    run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=0)))
-    clock.now = 5030.0
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=1)))
+    run(player._dispatch_packet(PLI.ENTERLEVEL, b"!"))
+    # c1 was marked seen at 5010 with c0's neighbours: nothing changed since.
     assert npc_props_sent(player) == []
+    clock.now = 5030.0
+    npc.message = "news"
+    player.send_raw.reset_mock()
+    run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=0)))
+    run(player._dispatch_packet(PLI.ENTERLEVEL, b"!"))
+    assert npc_props_sent(player) == [
+        build_npc_props(npc.id, {NPCPROP.MESSAGE: "news"})[1:-1]]
 
 
 def test_e_a_client_warp_inside_the_gmap_is_still_a_hop(tmp_path, clock):
     """A warp to a cell of the gmap the player is on: the cell's static data
-    (PlayerClientPackets.cpp:79), then warp's same-level branch, setPosition,
+    (PlayerClientPackets.cpp:84), then warp's same-level branch, setPosition,
     which runs the hop and sends the position props back (PlayerClient.cpp:
-    1240-1244, :1182-1201). No PLO_PLAYERWARP2."""
+    1271-1274). No PLO_PLAYERWARP2 and, since 042b7c8f, no dynamic data."""
     server = gmap_world(tmp_path)
     player = loaded_player(server)
     on_cell(server, player)
     run(player._dispatch_packet(PLI.LEVELWARP, warp_plain(0.5, 30, "c1.nw")))
     assert PLO.PLAYERWARP2 not in ids(player)
-    assert ids(player) == S_FULL + D_EMPTY + [PLO.PLAYERPROPS]
+    assert ids(player) == [PLO.LEVELNAME, PLO.BOARDPACKET, PLO.LEVELMODTIME,
+                           PLO.LEVELNAME, PLO.LEVELBOARD, PLO.PLAYERPROPS]
     assert player.level.name == "c1.nw" and player.visited_levels.visited("c0.nw")
     echo = sent(player)[-1][1]
     assert echo == build_player_props({PLPROP.GMAPLEVELX: 1, PLPROP.X2: 0.5})[1:-1]
@@ -877,7 +956,7 @@ def test_f_a_gs1_updateboard_change_is_gone_after_it_reverted(tmp_path, clock):
     player.send_raw.reset_mock()
     clock.now = 5020.0
     run(player._handle_level_warp(warp_plain(30, 30, "a.nw")))
-    assert modify_tiles(player) == [old]
+    assert modify_tiles(player) == [old] * 2        # one per dynamic block
 
 
 def test_f_a_gs1_updateboard_on_a_gmap_goes_to_the_3x3_as_boardmodify2(tmp_path, clock):
@@ -937,16 +1016,16 @@ def test_f_a_gs1_updateboard2_with_levelsautosave_saves_the_level_file(tmp_path,
 
 def test_f_a_gs1_board_write_matches_the_reference_array_write(tmp_path, clock):
     """GS1 `board[i] = n` writes the level's own tile array and nothing else
-    (GS1Variables.cpp:41-59): no board change, so a visited player whose client
-    time is not older gets the skip block (PlayerClient.cpp:1471), while a
-    first-time entrant gets the new tile in the board. Mutation: recording a
-    board change in the board[] setter fails the first assertion."""
+    (GS1Variables.cpp:41-59): no board change, so a returning player gets no
+    board change replayed; a warp without a cache time gets the board, which
+    holds the new tile (PlayerClient.cpp:1518). Mutation: recording a board
+    change in the board[] setter fails the first assertion."""
     def write(server, level):
         run_gs1(server, level, "if (created) { board[330] = 777; }")
 
     got, level = return_after_write(tmp_path, clock, write)
     assert level.board_changes == [] and level.get_tile(10, 5) == 777
-    assert not any(i in BOARD_MODIFY_IDS for i in got) and PLO.BOARDPACKET not in got
+    assert not any(i in BOARD_MODIFY_IDS for i in got) and PLO.BOARDPACKET in got
     server = make_server(tmp_path)
     server.world.add_level(level)
     fresh = loaded_player(server, 4)

@@ -102,18 +102,19 @@ def test_truncated_numeric_reader_divergence_is_documented(reader):
     ("method", "value"),
     [
         ("write_gchar", -1),
-        ("write_gchar", 224),
+        ("write_gchar", 256),
         ("write_gshort", -1),
-        ("write_gshort", 28767),
-        ("write_gshort", 28768),
+        ("write_gshort", 65536),
         ("write_gint3", -1),
-        ("write_gint3", 3682399),
-        ("write_gint3", 3682400),
+        ("write_gint3", 1 << 32),
+        ("write_gint4", -1),
         ("write_gint5", -1),
-        ("write_gint5", 0x100000000),
     ],
 )
 def test_out_of_range_writer_divergence_is_documented(method, value):
+    # The shared codec clamps negatives to 0 and large values to the top; the
+    # server codec wraps to the C++ parameter width first, as gs2lib does
+    # (see test_codec_reference_semantics.py for the exact bytes).
     local = LocalBuilder()
     shared = SharedBuilder()
     getattr(local, method)(value)
@@ -154,16 +155,21 @@ def test_malformed_reader_and_cursor_divergences_are_documented():
     assert shared.pos == 3
 
 
-def test_five_byte_reader_arithmetic_divergence_is_documented():
+def test_five_byte_reader_matches_shared_unsigned_arithmetic():
+    # readGInt5 sums the lanes as an unsigned int (CString.cpp:1853).
     data = b"\x00\x00\x00\x00\x00"
     local = LocalReader(data)
     shared = SharedReader(data)
-    assert local.read_gint5() == -32
-    assert shared.read_gint5() == 4227330016
+    assert local.read_gint5() == shared.read_gint5() == 4227330016
 
 
 def test_local_signed_and_newline_extensions():
+    # `>> (char)-1` is writeGChar(255): clamped to 223, byte 0xFF, which
+    # readGChar reads back as -33 (gs2lib CString.cpp:1717, :1818).
     data = LocalBuilder().write_gchar_signed(-1).write_newline().build()
+    assert data == b"\xff\n"
     reader = LocalReader(data)
-    assert reader.read_gchar_signed() == -1
+    assert reader.read_gchar_signed() == -33
     assert reader.read_byte() == 0x0A
+    reader = LocalReader(bytes([(-1 + 32) & 0xFF]))
+    assert reader.read_gchar_signed() == -1

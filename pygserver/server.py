@@ -580,11 +580,13 @@ class GameServer:
             await self.nc_manager._broadcast_to_ncs(packet, exclude)
 
     def get_player(self, player_id: int) -> Optional[Player]:
-        """Get player by ID."""
+        """Get a connection by id, of any kind (see lookup.py for the
+        reference's typed lookups)."""
         return self.players.get(player_id)
 
     def get_player_by_name(self, name: str) -> Optional[Player]:
-        """Get player by account name."""
+        """The first connection of any kind with this account name (see
+        lookup.py for the reference's typed lookups)."""
         name_lower = name.lower()
         for player in self.players.values():
             if player.account_name.lower() == name_lower:
@@ -645,7 +647,8 @@ class GameServer:
             packet = build_flag_del(name) if deleted else build_flag_set(name, value)
             await self.broadcast_to_all(packet)
 
-    async def handle_trigger_action(self, player: Player, x: float, y: float, action: str):
+    async def handle_trigger_action(self, player: Player, x: float, y: float, action: str,
+                                    from_script: bool = False):
         """
         Handle a serverside trigger action.
 
@@ -654,20 +657,34 @@ class GameServer:
             x: X position
             y: Y position
             action: Action string (e.g., "serverside,action,param1,param2")
+            from_script: an NPC script's triggeraction, which the reference
+                always sends to the level (GS1Commands.cpp:3682-3689), so an
+                unmatched action is not consumed here
         """
-        # Parse action
+        # Parse action. The reference lower-cases and trims the action name
+        # (PlayerClientPackets.cpp:1081-1082) and dispatches `serverside` and
+        # `servernpc` through its trigger commands (TriggerCommandHandlers.cpp:
+        # 30-58): with the NPC server, `serverside,<weapon>,...` raises the
+        # weapon's TRIGGERACTION "serverside" event (actionserverside) and
+        # `servernpc,<name>,...` the named NPC's; both are consumed whether or
+        # not the target exists. Without the NPC server neither command runs
+        # and the action is relayed (:1320-1328).
         from .gs2 import parse_csv_tolerant
         parts = parse_csv_tolerant(action)
-        if len(parts) < 2:
+        if not parts:
             return False
 
         carrier = parts[0].strip().lower()
-        action_type = parts[1].strip()
+        action_type = parts[1].strip() if len(parts) > 1 else ""
         params = parts[2:] if len(parts) > 2 else []
+        npc_server = bool(getattr(self.config, "serverside", True))
+        if not npc_server and not from_script:
+            return False
 
         logger.debug(f"Serverside trigger: {action_type} with params {params}")
 
-        if carrier == "serverside" and player is not None and self.gs2_manager is not None:
+        if (carrier == "serverside" and player is not None and action_type
+                and self.gs2_manager is not None):
             weapon = self.gs2_manager.get_weapon(action_type)
             runtime = getattr(weapon, "server_runtime", None)
             if runtime is not None:
@@ -677,87 +694,26 @@ class GameServer:
                               params=params)
                 return True
 
-        if carrier == "servernpc":
+        if carrier == "servernpc" and action_type:
             target = next((
                 npc for npc in self.npc_manager._npcs.values()
                 if npc.name.lower() == action_type.lower()
             ), None)
-            if target is None:
-                return False
-            from .gs1_host import run_npc_event
-            run_npc_event(target, "actionserverside", self, player,
-                          params=params)
-            return True
+            if target is not None:
+                from .gs1_host import run_npc_event
+                run_npc_event(target, "actionserverside", self, player,
+                              params=params)
+                return True
 
-        if carrier != "serverside" or player is None:
+        # An NPC script's triggeraction goes on to the level
+        # (GS1Commands.cpp:3682-3689). A client's `server...` action is
+        # consumed: the commands above return true, and any other name that
+        # starts with `server` becomes an event on the control NPC, which
+        # pygserver does not model (:1312-1319). No built-ins (warp,
+        # giverupees, addweapon, setflag, ...): the reference has none.
+        if from_script or player is None:
             return False
-
-        # Handle common triggers
-        if action_type == "warp":
-            # Format: serverside,warp,level,x,y
-            if len(params) >= 3:
-                level_name = params[0]
-                try:
-                    dest_x = float(params[1])
-                    dest_y = float(params[2])
-                except ValueError:
-                    return False
-                await player.warp(level_name, dest_x, dest_y)
-                return True
-
-        elif action_type == "setflag":
-            # Format: serverside,setflag,name,value
-            if len(params) >= 2:
-                flag_name = params[0]
-                flag_value = params[1]
-                player.set_flag(flag_name, flag_value)
-                return True
-
-        elif action_type == "addweapon":
-            # Format: serverside,addweapon,name
-            if len(params) >= 1:
-                weapon_name = params[0]
-                player.add_weapon(weapon_name)
-                if self.gs2_manager is not None:
-                    await self.gs2_manager.announce_weapon(player, weapon_name)
-                return True
-
-        elif action_type == "removeweapon":
-            # Format: serverside,removeweapon,name
-            if len(params) >= 1:
-                weapon_name = params[0]
-                player.remove_weapon(weapon_name)
-                return True
-
-        elif action_type == "giverupees":
-            # Format: serverside,giverupees,amount
-            if len(params) >= 1:
-                try:
-                    amount = int(params[0])
-                except ValueError:
-                    return False
-                player.rupees = min(9999, player.rupees + amount)
-                return True
-
-        elif action_type == "heal":
-            # Format: serverside,heal,amount
-            if len(params) >= 1:
-                try:
-                    amount = float(params[0])
-                except ValueError:
-                    return False
-                player.hearts = min(player.max_hearts, player.hearts + amount)
-                return True
-
-        elif action_type == "setlevel":
-            # Format: serverside,setlevel,flag,value
-            if len(params) >= 2 and player.level:
-                flag_name = params[0]
-                flag_value = params[1]
-                # Set level-specific flag
-                pass
-                return True
-        return False
+        return carrier.startswith("server")
 
     def control_login_allowed(self, player: Player) -> bool:
         """Player.cpp:685-694: RC, RC2 and NC need staff AND an admin-IP match.

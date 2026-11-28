@@ -52,6 +52,8 @@ class TestPrivateMessages:
         server = Server()
         sender = make_player(server, 1)
         server.players = {2: make_player(server, 2), 3: make_player(server, 3)}
+        for target in server.players.values():
+            target.logged_in = True      # Player.cpp:1892 looks up logged-in players
         payload = (PacketBuilder().write_gshort(2).write_gshort(2)
                    .write_gshort(3).write_string("hello").build())
         asyncio.run(sender._handle_private_message(payload))
@@ -184,7 +186,7 @@ class TestLeaderPackets:
         asyncio.run(leaving._cleanup())
         assert len(is_leader_packets(remaining)) == 1
 
-    def test_all_players_in_segment_receive_packet(self):
+    def test_no_player_in_a_segment_receives_the_packet(self):
         level = Level("segment.nw")
         server = LevelServer([level], {level.name})
         first = make_player(server, 1, level)
@@ -192,8 +194,9 @@ class TestLeaderPackets:
         server.players = {1: first, 2: second}
         asyncio.run(first._send_level(level))
         asyncio.run(second._send_level(level))
-        assert len(is_leader_packets(first)) == 2
-        assert len(is_leader_packets(second)) == 2
+        # 042b7c8f: never PLO_ISLEADER on a gmap (PlayerClient.cpp:1672).
+        assert not is_leader_packets(first)
+        assert not is_leader_packets(second)
 
 
 class TestContiguousWorldPlayerProps:

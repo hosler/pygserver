@@ -3,7 +3,8 @@
 import logging
 
 from ..board_changes import respawn_context, send_near
-from ..protocol.constants import PLI, PLTYPE
+from ..lookup import player_by_id, player_by_name
+from ..protocol.constants import PLI, PLO, PLTYPE
 from ..protocol.packets import PacketReader
 from .registry import handles
 from .versions import client_version
@@ -59,17 +60,18 @@ class MiscHandlers:
         # level's players, and on a grid map the players of the segments
         # around this one (Server::sendPacketToNearby, Server.cpp:2390-2413).
         if accepted is not None:
-            from ..protocol.packets import build_board_modify, build_board_modify2
+            # The client's bytes unchanged, behind the map position on a
+            # gmap (PlayerClientPackets.cpp:135, :139).
+            from ..protocol.packets import PacketBuilder, build_relay
             gmap_info = self.server.world.get_gmap_for_level(self.level.name)
             if gmap_info:
                 _, map_x, map_y = gmap_info
-                packet = build_board_modify2(
-                    map_x, map_y, x, y, w, h, tile_data[:expected_size]
-                )
+                packet = (PacketBuilder().write_gchar(PLO.BOARDMODIFY2)
+                          .write_gchar(map_x).write_gchar(map_y)
+                          .write_bytes(data.split(b"\0", 1)[0])
+                          .write_newline().build())
             else:
-                packet = build_board_modify(
-                    x, y, w, h, tile_data[:expected_size]
-                )
+                packet = build_relay(PLO.BOARDMODIFY, data)
             await send_near(self.server, self.level.name, packet,
                             gmap_info=gmap_info, exclude={self.id})
         # Entries evicted at the list bound (board_changes.py): their
@@ -116,7 +118,7 @@ class MiscHandlers:
         if manager is None:
             return
         # ServerList.cpp:577-579: an account that is not online gets no reply.
-        target = self.server.get_player_by_name(account_name)
+        target = player_by_name(self.server, account_name, PLTYPE.ANYPLAYER)  # ServerList.cpp:578
         if target is None or not target.logged_in:
             return
         # ServerList.cpp:581-583: no profile when the TARGET is 6.015 or later; an unlisted token is CLVER_UNKNOWN (IUtil.cpp:280), below 6.015, so it is answered.
@@ -217,6 +219,12 @@ class MiscHandlers:
         muted = bool(reader.read_gchar())
         logger.debug(f"{self.account_name} {'muted' if muted else 'unmuted'} player id {target_id} (client-local only)")
 
+    @handles(PLI.PROCESSRUNNING)
+    async def _handle_process_running(self, data: bytes):
+        """PLI_PROCESSRUNNING `{45}{GCHAR flag}`, the answer to
+        PLO_HASPROCESSRUNNING: handled with no reply (Player.cpp:1934)."""
+        return
+
     @handles(PLI.PROCESSLIST)
     async def _handle_process_list(self, data: bytes):
         """Handle PLI_PROCESSLIST packet.
@@ -232,7 +240,8 @@ class MiscHandlers:
     @handles(PLI.CLAIMPKER)
     async def _handle_claim_pker(self, data: bytes):
         """Handle PLI_CLAIMPKER packet."""
-        killer = self.server.get_player(PacketReader(data).read_gshort())
+        killer = player_by_id(self.server, PacketReader(data).read_unsigned_gshort(),
+                              PLTYPE.ANYCLIENT)  # PlayerClientPackets.cpp:416
         if killer is None or killer is self:
             return
         # GServer-v2/server/src/player/packets/PlayerClientPackets.cpp:405-414.

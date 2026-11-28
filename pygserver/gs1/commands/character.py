@@ -40,7 +40,16 @@ def _c_setimgpart(self, a, npc, player, ctx):
 
 def _c_setani(self, a, npc, player, ctx):
     if npc is not None and a:
-        npc.gani = to_str(a[0])
+        value = to_str(a[0])
+        # NPC.cpp:1287-1300: setting the gani it already has is ignored when
+        # that gani is loaded and CONTINUOUS (no resend, no restart).
+        if value == npc.gani:
+            gs2 = getattr(self.server, "gs2_manager", None) if self.server else None
+            find = getattr(gs2, "find_loaded_gani", None)
+            loaded = find(value.split(",", 1)[0]) if find is not None else None
+            if loaded is not None and loaded.continuous:
+                return
+        npc.gani = value
         self._dirty(npc)
 
 def _c_message(self, a, npc, player, ctx):
@@ -118,12 +127,15 @@ def _gattribs_of(obj):
 def _resolve_color(val):
     """Colour value for a #C0-#C7 slot, matching the C++ engine
     (GS1MessageCodes.cpp COLORS write + GS1Visitor::getColorValueFromString):
-    a STRING is looked up as a classic-colour name (unknown name -> 0, white),
+    a STRING is looked up as a colour name (unknown name -> 0, white),
     a genuine NUMBER is used as a raw palette index. GS1 passes bare tokens as
     strings, so `setplayerprop #C0,red` -> 4 but `setplayerprop #C0,9` -> 0
     ("9" is not a colour name), where treating it as a raw index would give 9."""
     if isinstance(val, str):
-        return _CLASSIC_COLOR_INDEX.get(val, 0)
+        # getColorIdFromName (Character.h:727-735): classic, then HTML + 20,
+        # case-insensitive, unknown 0 (37fff839).
+        from ..host import color_id_from_name
+        return color_id_from_name(val)
     return int(to_num(val)) & 0xFF
 
 def _apply_charprop(obj, code, val, table):
@@ -245,7 +257,7 @@ def _c_triggeraction(self, a, npc, player, ctx):
         handler = getattr(self.server, "handle_trigger_action", None)
         if handler is not None:
             carrier = action if fields[0] in ("serverside", "servernpc") else "gs1," + action
-            if await handler(player, x, y, carrier):
+            if await handler(player, x, y, carrier, from_script=True):
                 return
         manager = getattr(self.server, "npc_manager", None)
         if manager is not None and level is not None:

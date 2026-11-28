@@ -5,6 +5,12 @@ This module re-exports from the shared reborn_protocol library.
 Import from here for backwards compatibility.
 """
 
+# PlayerProp::GRALATS2 (83, PropertyNumeric<GBYTE5>; PlayerProps.h:112,
+# Player.h:786): the gralat count up to 999,999,999. reborn_protocol still
+# names the id UNKNOWN83 (same GBYTE5 width).
+PLPROP_GRALATS2 = 83
+GRALATS_MAX = 999_999_999
+
 # Re-export all constants from shared library
 from reborn_protocol.constants import (
     PLI,
@@ -27,6 +33,8 @@ from reborn_protocol.constants import (
 )
 
 __all__ = [
+    "PLPROP_GRALATS2",
+    "GRALATS_MAX",
     "PLI",
     "PLO",
     "PLPROP",

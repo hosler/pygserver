@@ -24,6 +24,7 @@ from pygserver.level import Level
 from pygserver.player import Player
 from pygserver.protocol.constants import PLO
 from pygserver.protocol.packets import PacketBuilder, PacketReader, build_baddy_hurt
+from pygserver.protocol.packet_codec import int8
 
 
 def _make_player(mock_server):
@@ -56,8 +57,9 @@ class TestBuildBaddyHurt:
         reader = PacketReader(packet)
         reader.read_gchar()  # packet id
         reader.read_gchar()  # baddy id
-        assert reader.read_gchar_signed() - 64 == 64
-        assert reader.read_gchar_signed() - 64 == -64
+        # PropertyHurtDxDy::deserialize: int8_t(readGChar() - MidPoint).
+        assert int8(reader.read_gchar_signed() - 64) == 64
+        assert int8(reader.read_gchar_signed() - 64) == -64
 
 
 class TestHandleBaddyHurtParse:
@@ -159,8 +161,8 @@ def test_handle_baddy_hurt_end_to_end_relay_uses_new_format():
         reader = PacketReader(packet)
         assert reader.read_gchar() == PLO.BADDYHURT
         assert reader.read_gchar() == baddy.id
-        hurt_dx = reader.read_gchar_signed() - 64
-        hurt_dy = reader.read_gchar_signed() - 64
+        hurt_dx = int8(reader.read_gchar_signed() - 64)
+        hurt_dy = int8(reader.read_gchar_signed() - 64)
         damage = reader.read_gchar()
         # Baddy sits directly east of the player -> knockback direction is
         # (+1, 0), i.e. hurtDX at the positive edge, hurtDY centered.

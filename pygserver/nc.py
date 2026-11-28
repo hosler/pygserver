@@ -168,7 +168,9 @@ class NCManager:
         # An empty packet is the npc-server's keep-alive poll (:50-53).
         if not data:
             return
-        npc_id = PacketReader(data).read_gint3()
+        # Every NC handler reads the NPC id with readGUInt (PlayerNCPackets.cpp:51,
+        # 72, 98, 124, 143, 193, 220, 251): three bytes, unsigned.
+        npc_id = PacketReader(data).read_unsigned_gint3()
 
         npc = self.server.npc_manager.get_npc(npc_id)
         if npc:
@@ -184,7 +186,7 @@ class NCManager:
         Only database NPCs, i.e. the ones NC_NPCADD created (:75); level and
         server-spawned NPCs are left alone.
         """
-        npc_id = PacketReader(data).read_gint3()
+        npc_id = PacketReader(data).read_unsigned_gint3()
 
         npc = self.server.npc_manager.get_npc(npc_id)
         if npc is not None and getattr(npc, 'database_npc', False):
@@ -204,7 +206,7 @@ class NCManager:
         NPC.cpp:117-162), then its `created` event runs again (:103). The
         script source is not reloaded.
         """
-        npc_id = PacketReader(data).read_gint3()
+        npc_id = PacketReader(data).read_unsigned_gint3()
 
         manager = self.server.npc_manager
         npc = manager.get_npc(npc_id)
@@ -224,7 +226,7 @@ class NCManager:
     async def _handle_npc_script_get(self, session: NCSession, data: bytes):
         """Handle NC_NPCSCRIPTGET - Get NPC script."""
         reader = PacketReader(data)
-        npc_id = reader.read_gint3()
+        npc_id = reader.read_unsigned_gint3()
 
         npc = self.server.npc_manager.get_npc(npc_id)
         if npc:
@@ -238,7 +240,7 @@ class NCManager:
     async def _handle_npc_script_set(self, session: NCSession, data: bytes):
         """Handle NC_NPCSCRIPTSET - Set NPC script."""
         reader = PacketReader(data)
-        npc_id = reader.read_gint3()
+        npc_id = reader.read_unsigned_gint3()
         # PlayerNCPackets.cpp:226: the script arrives gtokenized.
         script = "\n".join(guntokenize(
             reader.remaining().decode('latin-1', errors='replace')))
@@ -260,7 +262,7 @@ class NCManager:
     async def _handle_npc_warp(self, session: NCSession, data: bytes):
         """Handle NC_NPCWARP - Warp an NPC (PlayerNCPackets.cpp:113)."""
         reader = PacketReader(data)
-        npc_id = reader.read_gint3()
+        npc_id = reader.read_unsigned_gint3()
         x = reader.read_gchar() / 2.0
         y = reader.read_gchar() / 2.0
         level_name = reader.remaining().decode('latin-1', errors='replace').strip()
@@ -283,7 +285,7 @@ class NCManager:
     async def _handle_npc_flags_get(self, session: NCSession, data: bytes):
         """Handle NC_NPCFLAGSGET - Get NPC flags (PlayerNCPackets.cpp:183)."""
         reader = PacketReader(data)
-        npc_id = reader.read_gint3()
+        npc_id = reader.read_unsigned_gint3()
 
         npc = self.server.npc_manager.get_npc(npc_id)
         if npc:
@@ -297,7 +299,7 @@ class NCManager:
         The flag list is a toCSV row of `flag` / `flag=value` entries.
         """
         reader = PacketReader(data)
-        npc_id = reader.read_gint3()
+        npc_id = reader.read_unsigned_gint3()
         flags = guntokenize(reader.remaining().decode('latin-1', errors='replace'))
 
         npc = self.server.npc_manager.get_npc(npc_id)

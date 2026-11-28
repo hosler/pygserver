@@ -150,7 +150,7 @@ def test_consumed_serverside_action_does_not_relay(tmp_path):
         run_npc_event(source, "timeout", server, players[0])
         await asyncio.sleep(0)
         server.handle_trigger_action.assert_awaited_once_with(
-            players[0], 10, 10, "serverside,heal,1")
+            players[0], 10, 10, "serverside,heal,1", from_script=True)
         assert trigger_packets(players[0]) == []
     asyncio.run(run())
 

@@ -168,20 +168,68 @@ def test_v105_layers_and_empty_marker(tmp_path):
            for i in range(0, 8192, 2)]
     assert got == layer1
     check_sections(level)
-    assert level._unsupported_features == ["HEIGHTS"]
+    assert level._unsupported_features == []
+    assert level.heights == [float(h) for h in range(81)]
 
 
 def test_v105_bad_height_count_is_dropped(tmp_path):
     data = build(b"GR-V1.05", None, bits=13, layers=[board(lambda i: 1)],
                  heights=list(range(81)))
     data = data.replace(b"HEIGHTSEND", b"8,8\nHEIGHTSEND")
-    assert load(tmp_path, "a.graal", data)._unsupported_features == []
+    level = load(tmp_path, "a.zelda", data)
+    assert level._unsupported_features == [] and level.heights == []
 
 
 def test_v104_reads_no_heights(tmp_path):
     """The reference reads HEIGHTS only for GR-V1.05 (:479)."""
     data = build(b"GR-V1.04", board(lambda i: 1), bits=13, heights=list(range(81)))
-    assert load(tmp_path, "a.graal", data)._unsupported_features == []
+    level = load(tmp_path, "a.zelda", data)
+    assert level._unsupported_features == [] and level.heights == []
+
+
+def test_height_values_follow_strtod(tmp_path):
+    """string::toDouble(trim(v)) (StringUtils.h:1382-1409): a number prefix
+    is read, a token with none is 0.0, empty tokens are skipped."""
+    heights = ["1.5", " -2 ", "3e2", "4abc", "x", ".5"] + ["0"] * 75
+    data = build(b"GR-V1.05", None, bits=13, layers=[board(lambda i: 1)],
+                 heights=heights)
+    data = data.replace(b"HEIGHTS\n1.5,", b"HEIGHTS\n1.5,,")
+    level = load(tmp_path, "a.zelda", data)
+    assert level.heights[:6] == [1.5, -2.0, 300.0, 4.0, 0.0, 0.5]
+    assert len(level.heights) == 81
+
+
+def test_v105_heights_round_trip_through_save(tmp_path):
+    """Heights are kept, so the level serializes (it used to refuse) and the
+    saved GLEVNW01 text reads back the same heights and sections."""
+    heights = [h / 4 - 3 for h in range(81)]
+    data = build(b"GR-V1.05", None, bits=13,
+                 layers=[board(lambda i: 100 + i % 50)], heights=heights, **FULL)
+    level = load(tmp_path, "a.zelda", data)
+    assert level.heights == heights
+    saved = tmp_path / "saved.nw"
+    level.save_to_file(saved)
+    again = Level.load(str(saved))
+    assert again.heights == heights
+    assert again._tiles == level._tiles
+    assert again._links == level._links and again._signs == level._signs
+    assert again._chests == level._chests and again._npc_defs == level._npc_defs
+    assert again.serialize() == level.serialize()
+
+
+def test_text_level_heights_round_trip(tmp_path):
+    """GLEVNW01 HEIGHTS (LevelLoader.cpp:928-943) is read, kept and written
+    back; a wrong count is dropped like the binary section."""
+    rows = "\n".join(",".join(str(r * 9 + c) for c in range(9)) for r in range(9))
+    path = tmp_path / "h.nw"
+    path.write_text(f"GLEVNW01\nHEIGHTS\n{rows}\nHEIGHTSEND\n", encoding="latin-1")
+    level = Level.load(str(path))
+    assert level.heights == [float(v) for v in range(81)]
+    assert level._unsupported_features == []
+    assert "HEIGHTS" in level.serialize()
+    path.write_text("GLEVNW01\nHEIGHTS\n1,2,3\nHEIGHTSEND\n", encoding="latin-1")
+    short = Level.load(str(path))
+    assert short.heights == [] and "HEIGHTS" not in short.serialize()
 
 
 def test_z3_v102_uses_11_bit_codes(tmp_path):
@@ -359,13 +407,15 @@ def assert_reload_equals_fresh(path):
     assert cached._links == fresh._links and cached._signs == fresh._signs
     assert cached._baddies == fresh._baddies and cached._chests == fresh._chests
     assert cached._npc_defs == fresh._npc_defs
+    assert cached.heights == fresh.heights
 
 
 def test_reload_matches_fresh_load_synthetic(tmp_path):
     base = board(lambda i: 100 + i % 50)
     layer1 = board(lambda i: 0xFFFF if i % 3 else 17)
     path = tmp_path / "r.zelda"
-    path.write_bytes(build(b"GR-V1.05", None, bits=13, layers=[base, layer1], **FULL))
+    path.write_bytes(build(b"GR-V1.05", None, bits=13, layers=[base, layer1],
+                           heights=list(range(81)), **FULL))
     assert_reload_equals_fresh(path)
 
 

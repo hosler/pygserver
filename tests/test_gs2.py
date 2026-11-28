@@ -25,7 +25,7 @@ from pygserver.gs2 import (
 from pygserver.protocol.constants import PLO
 from pygserver.protocol.packets import (
     PacketBuilder,
-    build_load_script_bytecode,
+    build_class_bytecode,
     build_load_script_header,
     build_npc_weapon_script,
     build_npc_weapon_add_scripted,
@@ -138,9 +138,12 @@ def test_weapon_header_carries_a_decimal_crc_and_class_a_gint5_one():
     assert weapon.checksum != zlib.crc32(b"script body") & 0xffffffff
     assert klass.checksum == zlib.crc32(b"script body") & 0xffffffff
     assert weapon.des_key == klass.des_key
-    # ScriptClass puts its GINT5 checksum in the one header it ever sends.
-    assert klass.header == klass.header_with_crc
-    assert len(klass.header.rsplit(",", 1)[1].strip('"')) == 5
+    # ScriptClass.cpp:54-69: the bytecode header has no CRC; the
+    # PLO_LOADSCRIPT one adds a GINT5 checksum.
+    # toCSV quotes a field holding a byte outside 32..126 (StringUtils.h:984).
+    assert klass.header == to_csv(["class", "c", "1", klass.des_key])
+    assert klass.header_with_crc.startswith(klass.header + ",")
+    assert len(klass.header_with_crc[len(klass.header) + 1:].strip('"')) == 5
 
 
 def test_weapon_without_bytecode_has_zero_crc():
@@ -185,13 +188,14 @@ def test_weapon_script_packet_survives_newlines_in_the_bytecode():
     assert body[2 + header_len:] == BINARY_BYTECODE
 
 
-def test_load_script_bytecode_packet_round_trips():
-    packet = build_load_script_bytecode("class,qa,1,key", BINARY_BYTECODE)
+def test_v4_class_bytecode_packet_round_trips():
+    # PLO_CLASSBYTECODE {GCHAR len}{name}{bytecode} (ScriptClass.cpp:96).
+    packet = build_class_bytecode("qa", BINARY_BYTECODE)
 
-    body = strip_frame(packet, PLO.LOADSCRIPT)
-    header_len = body[0] - 32
-    assert body[1:1 + header_len] == b"class,qa,1,key"
-    assert body[1 + header_len:] == BINARY_BYTECODE
+    body = strip_frame(packet, PLO.CLASSBYTECODE)
+    name_len = body[0] - 32
+    assert body[1:1 + name_len] == b"qa"
+    assert body[1 + name_len:] == BINARY_BYTECODE
 
 
 def test_load_script_header_packet_is_bare_csv():
@@ -508,10 +512,36 @@ def test_unknown_class_gets_the_empty_bytecode_stub(tmp_path):
 
     run(manager.send_class_bytecode(player, "nosuchclass"))
 
+    # PlayerClientPackets.cpp:1597-1608: save flag 0, ten and five spaces.
     body = strip_frame(player.sent[0], PLO.WEAPONBYTECODE2)
     header_len = read_gshort(body, 0)
-    assert body[2:2 + header_len].startswith(b"class,nosuchclass,1,")
+    assert body[2:2 + header_len] == b"class,nosuchclass,0," + b" " * 10 + b"," + b" " * 5
     assert body[2 + header_len:] == b""
+
+
+def test_unknown_class_for_a_v4_client_is_a_bare_class_bytecode(tmp_path):
+    manager = make_manager(tmp_path, compiler_available=False)
+    manager.load()
+    player = FakePlayer()
+    player.client_version = 4.208
+
+    run(manager.send_class_bytecode(player, "nosuchclass"))
+
+    packet = player.sent[0]
+    framed = packet[ANNOUNCEMENT_SIZE:]
+    assert packet.startswith(build_raw_data_announcement(len(framed)))
+    assert strip_frame(framed, PLO.CLASSBYTECODE) == b"\x2bnosuchclass"
+
+
+def test_class_update_without_npc_server_is_not_answered(tmp_path):
+    manager = make_manager(tmp_path, compiler_available=False)
+    manager.load()
+    manager.server.config.serverside = False
+    player = FakePlayer()
+
+    run(manager.send_class_bytecode(player, "nosuchclass"))
+
+    assert player.sent == []
 
 
 def test_matching_class_checksum_sends_nothing(tmp_path):
@@ -522,11 +552,20 @@ def test_matching_class_checksum_sends_nothing(tmp_path):
     script = manager.get_class("qa_gs2vmclass")
     player = FakePlayer()
 
+    # A matching checksum registers the class again: PLO_LOADSCRIPT with the
+    # CRC header (ScriptClass::registerWithPlayer, ScriptClass.cpp:72-84).
     run(manager.send_class_bytecode(player, "qa_gs2vmclass", script.checksum))
-    assert player.sent == []
+    assert player.sent == [build_load_script_header(script.header_with_crc)]
 
+    # Otherwise the bytecode as PLO_HEADEREDBYTECODE (140) in PLO_RAWDATA.
+    player.sent.clear()
     run(manager.send_class_bytecode(player, "qa_gs2vmclass", 0))
     assert len(player.sent) == 1
+    framed = player.sent[0][ANNOUNCEMENT_SIZE:]
+    body = strip_frame(framed, PLO.WEAPONBYTECODE2)
+    header_len = read_gshort(body, 0)
+    assert body[2:2 + header_len] == script.header.encode("latin-1")
+    assert body[2 + header_len:] == BINARY_BYTECODE
 
 
 def test_class_without_bytecode_sends_no_source_with_empty_cache(tmp_path):
@@ -577,6 +616,7 @@ def test_missing_directories_are_not_an_error(tmp_path):
 # =============================================================================
 
 GANI_FIXTURE = (
+    "GANI0001\n"
     "SPRITE 200 BODY 0 0 32 32 body up\n"
     "SETBACKTO idle\n"
     "SCRIPT\n"
@@ -644,7 +684,7 @@ def test_matching_gani_checksum_sends_only_the_loadgani(tmp_path):
 
 
 def test_scriptless_gani_gets_the_loadgani_only(tmp_path):
-    write_gani(tmp_path, "qa_plain", "SETBACKTO walk\nSPRITE 200 BODY 0 0 32 32\n")
+    write_gani(tmp_path, "qa_plain", "GANI0001\nSETBACKTO walk\nSPRITE 200 BODY 0 0 32 32\n")
     manager = make_manager(tmp_path)
     player = FakePlayer()
 
@@ -654,14 +694,54 @@ def test_scriptless_gani_gets_the_loadgani_only(tmp_path):
     assert len(player.sent) == 1
 
 
-def test_unknown_gani_is_not_answered(tmp_path):
+def test_unknown_gani_gets_a_bare_loadgani(tmp_path):
+    """bf16e98e: a gani the server cannot load is answered with PLO_LOADGANI
+    naming it and no override list (PlayerClientPackets.cpp:1546-1551)."""
     manager = make_manager(tmp_path)
     player = FakePlayer()
 
     run(manager.send_gani(player, "nosuchgani"))
 
-    assert player.sent == []
+    assert player.sent == [bytes([PLO.LOADGANI + 32, 10 + 32]) + b"nosuchgani\n"]
     assert manager.ganis == {}       # misses are never cached
+
+
+def test_a_default_gani_gets_a_bare_loadgani_without_a_lookup(tmp_path):
+    """DefaultGanis (PlayerClient.h:44-49): checked by the lower-cased file
+    name before any lookup (PlayerClientPackets.cpp:1539-1543); the reply
+    names the gani as the client wrote it."""
+    write_gani(tmp_path, "walk")
+    manager = make_manager(tmp_path)
+    player = FakePlayer()
+
+    run(manager.send_gani(player, "Walk"))
+
+    assert player.sent == [bytes([PLO.LOADGANI + 32, 4 + 32]) + b"Walk\n"]
+    assert manager.ganis == {}
+
+
+def test_a_gani_without_the_header_line_is_not_loaded(tmp_path):
+    """GameAni::load (GameAni.cpp:36-38): GANI0001 or GANI0002 first."""
+    write_gani(tmp_path, "qa_bad", "SETBACKTO walk\n")
+    write_gani(tmp_path, "qa_movie", "GANI0002\r\nSETBACKTO  sit stand \n")
+    manager = make_manager(tmp_path, compiler_available=False)
+
+    assert manager.get_gani("qa_bad") is None
+    assert manager.get_gani("qa_movie").setbackto == "sit stand"
+
+
+def test_setbackto_is_force_quoted_csv():
+    from pygserver.protocol.packets import build_load_gani
+    packet = build_load_gani("g", 'a"b\\c')
+    assert strip_frame(packet, PLO.LOADGANI) == b'!g"SETBACKTO a""b\\\\c"'
+
+
+def test_the_gani_flags_follow_the_reference_parse():
+    from pygserver.gs2 import parse_gani
+    info = parse_gani("GANI0001\nCONTINUOUS\nLOOP 0\nSINGLEDIRECTION 2\n"
+                      "ANI\nCONTINUOUS 0\nANIEND\n")
+    assert (info["continuous"], info["loop"], info["singledirection"]) == (
+        True, False, True)
 
 
 def test_gani_lookup_strips_a_trailing_suffix_and_caches_the_hit(tmp_path):

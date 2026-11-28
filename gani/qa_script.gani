@@ -1,3 +1,4 @@
+GANI0001
 SPRITE    0     sprites.png    0    0   24   12 shadow
 SPRITE   10          SHIELD    0    0    6   18 shield up
 SPRITE   11          SHIELD    6    0    8   20 shield left

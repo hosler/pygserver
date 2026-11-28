@@ -85,21 +85,35 @@ def adjacent_payload(modtime, name):
 
 @pytest.mark.parametrize('modtime', [0, 1, 1_700_000_000])
 def test_adjacent_level_reads_modtime_before_the_name(world, modtime):
-    """The answer is the static block (PlayerClient.cpp:1446-1522): the
-    neighbour's name, its board, the empty chest list, its mod time (0, it
-    has no file) and the player's own level name. A misread mod time would
-    turn into a wrong level name and no answer at all."""
+    """The answer is the static block (PlayerClient.cpp:1481-1578) for the
+    neighbour, whose mod time is 0 (it has no file). A loaded client naming
+    that time gets nothing (:1500); a newer time gets the name, the empty
+    board, the mod time and the leader flag of the player's own level, and no
+    trailing level name for a plain level (:1566-1572). A misread mod time
+    would turn into a wrong level name and no answer at all."""
     world.sender.level = world.level
     world.sender.level_loaded = True
     run(world.sender._handle_adjacent_level(adjacent_payload(modtime, "cellar.nw")))
 
+    if modtime == 0:
+        assert sent(world.sender) == []
+        return
+    name = bytes([PLO.LEVELNAME + 32]) + b"cellar.nw\n"
+    empty_board = bytes([PLO.LEVELBOARD + 32]) + b"\n"
+    mod_time = bytes([PLO.LEVELMODTIME + 32]) + b"\x20" * 5 + b"\n"
+    assert sent(world.sender) == [name + empty_board + mod_time,
+                                  bytes([PLO.ISLEADER + 32]) + b"\n"]
+
+
+def test_adjacent_level_older_time_gets_the_board(world):
+    world.sender.level = world.level
+    world.sender.level_loaded = True
+    world.other_level.mod_time = 50
+    run(world.sender._handle_adjacent_level(adjacent_payload(49, "cellar.nw")))
     board = bytes([PLO.BOARDPACKET + 32]) + bytes(8192) + b"\n"
     announcement = bytes([PLO.RAWDATA + 32]) + PacketBuilder().write_gint3(len(board)).build() + b"\n"
-    name = bytes([PLO.LEVELNAME + 32]) + b"cellar.nw\n"
-    mod_time = bytes([PLO.LEVELMODTIME + 32]) + b"\x20" * 5 + b"\n"
-    own_name = bytes([PLO.LEVELNAME + 32]) + b"lobby.nw\n"
-    assert sent(world.sender) == [name + announcement + board + mod_time + own_name,
-                                  bytes([PLO.ISLEADER + 32]) + b"\n"]
+    assert sent(world.sender)[0].startswith(
+        bytes([PLO.LEVELNAME + 32]) + b"cellar.nw\n" + announcement + board)
 
 
 def test_adjacent_level_unknown_name_sends_nothing(world):

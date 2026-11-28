@@ -35,7 +35,7 @@ from .protocol.packets import (
     build_default_weapon,
     build_gani_script,
     build_load_gani,
-    build_load_script_bytecode,
+    build_class_bytecode,
     build_load_script_header,
     build_npc_weapon_add,
     build_npc_weapon_add_scripted,
@@ -53,8 +53,8 @@ CLIENTSIDE_MARKER = "//#CLIENTSIDE"
 
 #: Empty-bytecode header the client gets for a class it asked for and we don't
 #: have; without it a weapon's join() of a missing class never settles
-#: (PlayerClientPackets.cpp msgPLI_UPDATECLASS, which answers with
-#: PLO_WEAPONBYTECODE2 rather than PLO_LOADSCRIPT on purpose).
+#: (msgPLI_UPDATECLASS, PlayerClientPackets.cpp:1597-1608: PLO_HEADEREDBYTECODE
+#: with save flag 0, which keeps the client from caching it).
 _ZERO_KEY = "\x20" * 10
 _ZERO_CRC = "\x20" * 5
 
@@ -217,11 +217,12 @@ def split_clientside(source: str) -> Tuple[str, str]:
 # =============================================================================
 
 def to_csv(fields: List[str]) -> str:
-    """Join header fields the way string::toCSV does: a field containing a
-    quote, comma or backslash is wrapped in quotes with those chars doubled."""
+    """Join header fields the way string::toCSV does (StringUtils.h:975-1012):
+    a field containing a quote, comma, backslash or a byte outside 32..126 is
+    wrapped in quotes with quotes and backslashes doubled."""
     parts = []
     for field_value in fields:
-        if any(c in field_value for c in '",\\'):
+        if any(c in '",\\' or not 32 <= ord(c) <= 126 for c in field_value):
             parts.append('"' + ''.join(c * 2 if c in '"\\' else c
                                        for c in field_value) + '"')
         else:
@@ -320,8 +321,10 @@ class GS2Script:
                          else zlib.crc32(self.bytecode) & 0xFFFFFFFF)
         parts = [self.kind, self.name, '1', self.des_key]
         if self.kind == 'class':
-            self.header = to_csv(parts + [_gint5(self.checksum)])
-            self.header_with_crc = self.header
+            # ScriptClass.cpp:54-69: the bytecode packet's header has no CRC,
+            # PLO_LOADSCRIPT's adds it as a GINT5.
+            self.header = to_csv(parts)
+            self.header_with_crc = to_csv(parts + [_gint5(self.checksum)])
         else:
             self.header = to_csv(parts)
             self.header_with_crc = to_csv(parts + [str(self.checksum)])
@@ -386,34 +389,92 @@ class GS2Gani:
     script: str = ''
     bytecode: bytes = b''
     checksum: int = 0
+    continuous: bool = False
+
+
+#: GameAni::load (GameAni.cpp:36-38): the first line names the format.
+GANI_HEADERS = ("GANI0001", "GANI0002")
+
+#: PlayerClient.h:44-49: ganis every client has; PLI_UPDATEGANI for one of
+#: these is answered with a bare PLO_LOADGANI.
+DEFAULT_GANIS = frozenset((
+    "carried.gani", "carry.gani", "carrystill.gani", "carrypeople.gani",
+    "dead.gani", "def.gani", "ghostani.gani", "grab.gani", "gralats.gani",
+    "hatoff.gani", "haton.gani", "hidden.gani", "hiddenstill.gani",
+    "hurt.gani", "idle.gani", "kick.gani", "lava.gani", "lift.gani",
+    "maps1.gani", "maps2.gani", "maps3.gani", "pull.gani", "push.gani",
+    "ride.gani", "rideeat.gani", "ridefire.gani", "ridehurt.gani",
+    "ridejump.gani", "ridestill.gani", "ridesword.gani", "shoot.gani",
+    "sit.gani", "skip.gani", "sleep.gani", "spin.gani", "swim.gani",
+    "sword.gani", "walk.gani", "walkslow.gani",
+))
+
+_GANI_FLAG_SECTIONS = ("CONTINUOUS", "LOOP", "SINGLEDIRECTION")
+
+
+def _gani_flag(data: str) -> bool:
+    """`data.empty() || !DoubleIsZero(string::toFloat(data))`: a bare keyword
+    or a value that reads as a non-zero float (GameAni.cpp:59-70)."""
+    if not data:
+        return True
+    from .config import _float_setting
+    return _float_setting(data) != 0.0
+
+
+def parse_gani(text: str, check_header: bool = True) -> Optional[Dict[str, Any]]:
+    """GameAni::load (GameAni.cpp:20-151): None unless the first line is
+    GANI0001 or GANI0002. Reads SETBACKTO (the trimmed rest of the line),
+    the CONTINUOUS / LOOP / SINGLEDIRECTION flags and the SCRIPT..SCRIPTEND
+    block; an ANI section is skipped up to the text ANIEND. Lines are split
+    at '\n' with one trailing '\r' dropped (File::readLine); a section is
+    the text before the first space of the trimmed line."""
+    pos = 0
+    size = len(text)
+
+    def read_line() -> str:
+        nonlocal pos
+        end = text.find('\n', pos)
+        if end < 0:
+            end = size
+        line = text[pos:end]
+        pos = min(size, end + 1)
+        return line[:-1] if line.endswith('\r') else line
+
+    if check_header and read_line() not in GANI_HEADERS:
+        return None
+    info: Dict[str, Any] = {"setbackto": "", "script": "",
+                            "continuous": False, "loop": False,
+                            "singledirection": False}
+    while pos < size:
+        line = read_line().strip(' \t\r\n\v\f')
+        if not line:
+            continue
+        section, _, data = line.partition(' ')
+        section, data = section.strip(), data.strip(' \t\r\n\v\f')
+        if section in _GANI_FLAG_SECTIONS:
+            info[section.lower()] = _gani_flag(data)
+        elif section == "SETBACKTO":
+            info["setbackto"] = data
+        elif section == "SCRIPT":
+            lines = []
+            while pos < size:
+                body = read_line()
+                if body.strip(' \t\r\n\v\f') == "SCRIPTEND":
+                    break
+                lines.append(body)
+            info["script"] = "\n".join(lines)
+        elif section == "ANI":
+            end = text.find("ANIEND", pos)
+            pos = size if end < 0 else end + len("ANIEND")
+    return info
 
 
 def parse_gani_file(text: str) -> Tuple[str, str]:
-    """Pull (setbackto, script) out of a .gani file per GameAni::load.
-
-    Everything else in the file (SPRITE/ANI/DEFAULT*) is rendering data the
-    client reads from its own downloaded copy, so only these two lines matter
-    here. Note the SCRIPT block is compiled whole, including its
-    `//#CLIENTSIDE` line: a gani has no serverside half to split off
-    (ScriptSystem::getCompiledClientScript).
-    """
-    setbackto = ''
-    script_lines: List[str] = []
-    lines = text.replace('\r', '').split('\n')
-    i = 0
-    while i < len(lines):
-        parts = lines[i].split()
-        i += 1
-        if not parts:
-            continue
-        if parts[0] == 'SETBACKTO' and len(parts) >= 2:
-            setbackto = parts[1]
-        elif parts[0] == 'SCRIPT':
-            while i < len(lines) and not lines[i].startswith('SCRIPTEND'):
-                script_lines.append(lines[i])
-                i += 1
-            i += 1
-    return setbackto, '\n'.join(script_lines)
+    """(setbackto, script) of a gani body, header not checked (parse_gani).
+    The SCRIPT block is compiled whole, including its `//#CLIENTSIDE` line:
+    a gani has no serverside half to split off."""
+    info = parse_gani(text, check_header=False)
+    return info["setbackto"], info["script"]
 
 
 # =============================================================================
@@ -722,9 +783,12 @@ class GS2ScriptManager:
         if raw is None:
             return None
 
-        setbackto, script = parse_gani_file(raw.decode('latin-1', errors='replace'))
-        gani = GS2Gani(name=name, setbackto=setbackto, script=script)
-        gani.bytecode = self.compiler.compile(script, name) or b''
+        info = parse_gani(raw.decode('latin-1', errors='replace'))
+        if info is None:
+            return None
+        gani = GS2Gani(name=name, setbackto=info["setbackto"],
+                       script=info["script"], continuous=info["continuous"])
+        gani.bytecode = self.compiler.compile(gani.script, name) or b''
         gani.checksum = zlib.crc32(gani.bytecode) & 0xFFFFFFFF
         self.ganis[name.lower()] = gani
         return gani
@@ -748,40 +812,81 @@ class GS2ScriptManager:
 
     async def send_class_bytecode(self, player: 'Player', name: str,
                                   checksum: int = 0):
-        """Answer PLI_UPDATECLASS with PLO_LOADSCRIPT (in PLO_RAWDATA).
+        """Answer PLI_UPDATECLASS (PlayerClientPackets.cpp:1576-1618).
 
-        A missing class gets an empty-bytecode stub; unchanged classes and
-        classes without bytecode get no payload.
-        """
+        Nothing without the NPC server. A class whose checksum the client
+        already has is registered again (ScriptClass::registerWithPlayer,
+        ScriptClass.cpp:72-84: modern generation only, PLO_LOADSCRIPT for
+        5.07+, the bytecode itself for older clients); otherwise its bytecode
+        goes out (:86-97): PLO_HEADEREDBYTECODE `{GSHORT len}{header}{code}`
+        for 5.07+, PLO_CLASSBYTECODE `{GCHAR len}{name}{code}` before, both
+        inside PLO_RAWDATA. A missing class gets an empty stub."""
+        from .handlers.versions import client_version
+        config = self.server.config
+        if not getattr(config, 'serverside', True):
+            return
+        version = client_version(player)
         script = self.get_class(name)
         if script is None:
-            stub = to_csv(['class', name, '1', _ZERO_KEY, _ZERO_CRC])
-            await player.send_raw(build_npc_weapon_script(stub, b''))
+            if version >= 5.07:
+                stub = to_csv(['class', name, '0', _ZERO_KEY, _ZERO_CRC])
+                await player.send_raw(build_npc_weapon_script(stub, b''))
+            else:
+                packet = build_class_bytecode(name, b'')
+                await player.send_raw(build_raw_data_announcement(len(packet)) + packet)
             return
-        if checksum == script.checksum or not script.bytecode:
+        if checksum == script.checksum:
+            generation = str(getattr(config, 'generation', '') or '').lower()
+            if generation in ('', 'modern') and script.header_with_crc and script.bytecode:
+                if version >= 5.07:
+                    await player.send_raw(build_load_script_header(script.header_with_crc))
+                else:
+                    await self._send_class_code(player, script, version)
             return
-        packet = build_load_script_bytecode(script.header, script.bytecode)
+        await self._send_class_code(player, script, version)
+
+    async def _send_class_code(self, player: 'Player', script: 'GS2Script',
+                               version: float) -> None:
+        """ScriptClass::sendByteCodeToPlayer (ScriptClass.cpp:86-97)."""
+        if not script.bytecode:
+            return
+        if version >= 5.07:
+            packet = build_npc_weapon_script(script.header, script.bytecode)
+        else:
+            packet = build_class_bytecode(script.name, script.bytecode)
         await player.send_raw(build_raw_data_announcement(len(packet)) + packet)
         logger.debug(f"GS2: sent class {script.name} bytecode "
                      f"({len(script.bytecode)} bytes) to player {player.id}")
 
-    async def send_gani(self, player: 'Player', name: str, checksum: int = 0):
-        """Answer PLI_UPDATEGANI: the compiled script as PLO_GANISCRIPT when
-        the client's copy is stale, then always PLO_LOADGANI.
+    def find_loaded_gani(self, name: str) -> Optional[GS2Gani]:
+        """AnimationManager::findResource: a gani already loaded, without
+        loading one."""
+        if name.lower().endswith('.gani'):
+            name = name[:-5]
+        return self.ganis.get(name.lower())
 
-        A gani we can't find gets no answer at all (msgPLI_UPDATEGANI returns
-        early on a missing animation) - the client keeps rendering the .gani
-        file it downloaded through the ordinary file path.
-        """
-        gani = self.get_gani(name)
+    async def send_gani(self, player: 'Player', name: str, checksum: int = 0):
+        """Answer PLI_UPDATEGANI (PlayerClientPackets.cpp:1532-1562). The file
+        is the lower-cased name + `.gani`. A default gani, or one the server
+        cannot load, gets a bare PLO_LOADGANI naming it; a known one gets its
+        bytecode when the client's checksum differs, then PLO_LOADGANI with
+        its SETBACKTO.
+
+        Divergence: the reference never sends gani bytecode (GameAni::setScript
+        stores the compile result in m_client_script, but sendByteCodeToPlayer
+        and hasChecksum read m_script and checksums nothing sets,
+        GameAni.cpp:154-175); here a compiled gani script does go out."""
+        file_name = name.lower() + ".gani"
+        gani = None if file_name in DEFAULT_GANIS else self.get_gani(file_name)
         if gani is None:
+            await player.send_raw(build_load_gani(name, None))
             return
         if gani.bytecode and gani.checksum != checksum:
             packet = build_gani_script(gani.name, gani.bytecode)
             await player.send_raw(build_raw_data_announcement(len(packet)) + packet)
             logger.debug(f"GS2: sent gani {gani.name} bytecode "
                          f"({len(gani.bytecode)} bytes) to player {player.id}")
-        await player.send_raw(build_load_gani(gani.name, gani.setbackto))
+        await player.send_raw(build_load_gani(name, gani.setbackto))
 
     async def announce_weapon(self, player: 'Player', name: str) -> bool:
         """Push a compiled weapon to a player: PLO_NPCWEAPONADD carrying the

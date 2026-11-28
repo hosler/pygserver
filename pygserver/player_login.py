@@ -256,6 +256,9 @@ class LoginService:
                 account = account_manager.create_account(player.account_name)
             account_manager.load_player_from_account(player, account)
             player.admin_rights = account.admin_rights
+            # From here the connection holds a copy of the account that its
+            # disconnect would save; RC edits look it up (lookup.py).
+            player.account_attached = True
 
         # GServer-v2/server/src/player/PlayerClient.cpp:453-471: whole days
         # truncate toward zero, and even capped deviation resets the clock.
@@ -348,7 +351,8 @@ class LoginService:
         # PlayerClient.cpp:449,659: a client counts as loaded, and so is saved
         # on disconnect, only once the login and first level have gone out.
         # RC and NC never reach this line and never save their own state.
-        player.account_loaded = True
+        # An RC reset during the login (rc.py) blocks the save for good.
+        player.account_loaded = not getattr(player, 'account_save_blocked', False)
         return True
 
     def _account_online(self, account_name: str) -> bool:

@@ -212,12 +212,18 @@ async def test_pvp_kill_ap_update(enabled, sparring, victim_ap, expected):
         assert killer.send_props.await_count == 1
 
 
+# 3acbeda7: the clientside script, line ends mangled to 0xa7, must be exactly
+# `sparringzone` or `//#CLIENTSIDE` 0xa7 `sparringzone` (NPC.cpp:779-781,
+# Level.cpp:1591-1595); a prefix is no longer enough.
 @pytest.mark.parametrize('serverside,code,sparring', [
-    (True, '//#CLIENTSIDE\n  \nsparringzone;', True),
-    (False, '  \nsparringzone;', True),
-    (True, 'sparringzone;', False),
-    (False, '// comment\nsparringzone;', False),
-    (False, 'Sparringzone;', False),
+    (True, '//#CLIENTSIDE\n  \nsparringzone', True),
+    (False, '//#CLIENTSIDE\nsparringzone', True),
+    (False, '  \nsparringzone', True),
+    (True, '//#CLIENTSIDE\n  \nsparringzone;', False),
+    (False, '  \nsparringzone;', False),
+    (True, 'sparringzone', False),
+    (False, '// comment\nsparringzone', False),
+    (False, 'Sparringzone', False),
 ])
 async def test_sparring_zone_cached_from_client_script(serverside, code, sparring):
     server = GameServer(ServerConfig(serverside=serverside))

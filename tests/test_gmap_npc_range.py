@@ -92,8 +92,9 @@ def active_levels(player):
 
 def test_gmap_entry_frames_the_npc_block_with_the_gmap_name_once(tmp_path, clock):
     """Level::sendNPCsToPlayer sends PLO_SETACTIVELEVEL only when the owner
-    changes (Level.cpp:1455-1459); every gmap NPC's owner is the gmap, so one
-    before the block and one closing it (PlayerClient.cpp:1555)."""
+    changes (Level.cpp:1468-1472); every gmap NPC's owner is the gmap, so one
+    before each NPC block and none closing it (042b7c8f). The entry sends
+    the dynamic data twice (PlayerClient.cpp:1342, 1376)."""
     server = gmap_world(tmp_path)
     new_npc(server, "c11.nw")
     new_npc(server, "c11.nw", x=20.0)
@@ -101,8 +102,7 @@ def test_gmap_entry_frames_the_npc_block_with_the_gmap_name_once(tmp_path, clock
     run(player.warp("c11.nw", 30, 30))
     framing = [packet_id for packet_id in ids(player)
                if packet_id in (PLO.SETACTIVELEVEL, PLO.NPCPROPS)]
-    assert framing == [PLO.SETACTIVELEVEL, PLO.NPCPROPS, PLO.NPCPROPS,
-                       PLO.SETACTIVELEVEL]
+    assert framing == [PLO.SETACTIVELEVEL, PLO.NPCPROPS, PLO.NPCPROPS] * 2
     assert active_levels(player) == [b"m.gmap", b"m.gmap"]
 
 
@@ -121,7 +121,8 @@ def test_both_map_axes_go_out_with_a_loaded_gmap_npc(tmp_path, clock):
     npc = new_npc(server, "c21.nw", x=12.0, y=14.0)
     player = loaded_player(server)
     run(player.warp("c21.nw", 30, 30))
-    [props] = npc_props(player)[npc.id]
+    props, again = npc_props(player)[npc.id]
+    assert again == props
     assert props[NPCPROP.GMAPLEVELX] == 2 and props[NPCPROP.GMAPLEVELY] == 1
     assert (props[NPCPROP.X2], props[NPCPROP.Y2]) == (12.0, 14.0)
     raw = npc.build_props_packet()
@@ -219,7 +220,8 @@ def test_a_crossing_stamps_only_the_changed_axis(tmp_path, clock):
     clock.now = 5030.0
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.LEVELWARP, warp_plain(30, 30, "c21.nw")))
-    [props] = npc_props(player)[npc.id]
+    props, again = npc_props(player)[npc.id]
+    assert again == props
     assert set(props) == {NPCPROP.X, NPCPROP.X2, NPCPROP.GMAPLEVELX}
     assert props[NPCPROP.GMAPLEVELX] == 2 and props[NPCPROP.X2] == 0.5
 
@@ -285,10 +287,12 @@ def test_entry_sends_the_npcs_of_the_3x3_clipped_to_the_map(tmp_path, clock):
     assert active_levels(at_middle) == [b"m.gmap", b"m.gmap"]
 
 
-def test_a_hop_filters_every_cell_by_the_entered_cells_leave_time(tmp_path, clock):
-    """cachedModTime = getLevelLastEnteredTime(subLevel) (PlayerClient.cpp:
-    1534) is passed for all NPCs (:1552); the neighbour's own record is never
-    read. Mutation: filtering by the NPC's own cell drops the message."""
+def test_the_cutoff_is_raised_to_the_record_of_the_npcs_own_cell(tmp_path, clock):
+    """042b7c8f, Level.cpp:1459-1465: the cutoff starts at the entered
+    cell's record and is raised, per NPC, to the record of the NPC's own
+    cell, so a neighbour's NPC changed while the player stood in that cell is
+    not sent again. Mutation: filtering by the entered cell only (the old
+    rule) resends the message."""
     server = gmap_world(tmp_path)
     clock.now = 1000.0
     neighbour = new_npc(server, "c10.nw")
@@ -298,20 +302,25 @@ def test_a_hop_filters_every_cell_by_the_entered_cells_leave_time(tmp_path, cloc
     run(player.warp("c11.nw", 30, 30))
     clock.now = 5010.0
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(y=0)))     # to c10
+    run(player._dispatch_packet(PLI.ENTERLEVEL, b"!"))
     clock.now = 5020.0
     neighbour.message = "news"
     neighbour.observe_props(5020.0)
     clock.now = 5025.0
     player.send_raw.reset_mock()
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(y=1)))     # back to c11
+    assert ids(player) == []
+    run(player._dispatch_packet(PLI.ENTERLEVEL, b"!"))
     assert player.visited_levels.left_at("c10.nw") == 5025.0
-    assert npc_props(player)[neighbour.id] == [{NPCPROP.MESSAGE: "news"}]
+    assert player.visited_levels.dynamic_at("c11.nw") == 5025.0
+    assert neighbour.id not in npc_props(player)
 
 
 def test_a_hop_to_a_new_cell_resends_the_overlap_whole_and_deletes_nothing(tmp_path, clock):
-    """First visit to the entered cell: no time, so all nine cells' NPCs go
-    out with every prop, the shared ones again; cells dropping out of the
-    3x3 get no PLO_NPCDEL (the reference client hides them itself)."""
+    """First visit to the entered cell, after PLI_ENTERLEVEL: no record for
+    it or for the NPC's cell, so the NPCs of its 3x3 go out with every prop,
+    the shared ones again; cells dropping out of the 3x3 get no PLO_NPCDEL
+    (the reference client hides them itself)."""
     server = gmap_world(tmp_path)
     clock.now = 1000.0
     kept = new_npc(server, "c11.nw")
@@ -323,6 +332,7 @@ def test_a_hop_to_a_new_cell_resends_the_overlap_whole_and_deletes_nothing(tmp_p
     player.send_raw.reset_mock()
     clock.now = 5010.0
     run(player._dispatch_packet(PLI.PLAYERPROPS, map_props(x=2)))     # to c21
+    run(player._dispatch_packet(PLI.ENTERLEVEL, b"!"))
     assert npc_props(player)[kept.id] == [kept.wire_props(include_script=True)]
     assert dropped.id not in npc_props(player)
     assert PLO.NPCDEL not in ids(player) and PLO.NPCDEL2 not in ids(player)

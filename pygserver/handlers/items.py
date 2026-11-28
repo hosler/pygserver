@@ -2,8 +2,8 @@
 
 import logging
 
-from ..protocol.constants import PLI
-from ..protocol.packets import PacketReader, build_item_del
+from ..protocol.constants import PLI, PLO, LevelItemType
+from ..protocol.packets import PacketBuilder, PacketReader, build_item_del, build_relay
 from .registry import handles
 
 logger = logging.getLogger(__name__)
@@ -20,7 +20,18 @@ class ItemHandlers:
         reader = PacketReader(data)
         x = reader.read_gchar() / 2.0
         y = reader.read_gchar() / 2.0
-        item_type = reader.read_gchar() if reader.remaining() else 0
+        # PlayerClientPackets.cpp:355-356: an int8_t readGChar, and
+        # LevelItem::getItemId (LevelItem.cpp:20-26) turns a negative or
+        # unknown id into INVALID.
+        item_type = reader.read_gchar_signed() if reader.remaining() else 0
+        # The relay is rebuilt from the values read, the original item id
+        # included: `>> (char)(loc * 2) >> (char)item` (:376), each through
+        # writeGChar, so a position byte below 0x20 goes out as 0xFF.
+        relay = (PacketBuilder().write_gchar(PLO.ITEMADD)
+                 .write_gchar(int(x * 2)).write_gchar(int(y * 2))
+                 .write_gchar(item_type).write_newline().build())
+        if item_type < 0 or item_type not in LevelItemType._value2member_map_:
+            item_type = LevelItemType.INVALID
 
         # PlayerClientPackets.cpp:352-354: with `disableitemdropping` the
         # sender's own item is taken back and nothing is spawned or relayed.
@@ -33,11 +44,11 @@ class ItemHandlers:
             return
 
         if hasattr(self.server, 'item_manager'):
-            from ..protocol.constants import LevelItemType
             await self.server.item_manager.spawn_item(
                 self.level, x, y, LevelItemType(item_type),
                 exclude_player_id=self.id,
                 layer=getattr(self, 'layer', 0),
+                relay=relay,
             )
 
     @handles(PLI.ITEMDEL)
@@ -57,8 +68,9 @@ class ItemHandlers:
         x = reader.read_gchar() / 2.0
         y = reader.read_gchar() / 2.0
 
+        # :396: relayed byte for byte.
         await self.server.broadcast_to_level(
-            self.level.name, build_item_del(x, y), exclude={self.id})
+            self.level.name, build_relay(PLO.ITEMDEL, data), exclude={self.id})
         if hasattr(self.server, 'item_manager'):
             self.server.item_manager.remove_item_silently(self.level.name, x, y)
 

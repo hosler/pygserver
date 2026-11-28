@@ -421,18 +421,13 @@ class BaddyManager:
         """Make baddy attack a player."""
         baddy.attack_cooldown = 1.0  # 1 second cooldown
 
-        # Calculate knockback direction
-        dx = absolute_position(player)[0] - baddy.x
-        dy = absolute_position(player)[1] - baddy.y
-        distance = max(0.1, math.sqrt(dx * dx + dy * dy))
-        knockback_x = (dx / distance) * 2
-        knockback_y = (dy / distance) * 2
-
-        # Apply damage
+        # Apply damage, pushing the player away from the baddy the way a
+        # server-made hit does (Server::hitPlayer).
         if hasattr(self.server, 'combat_manager'):
-            from .combat import DamageType
+            from .combat import DamageType, hit_player_push
+            hurt_dx, hurt_dy = hit_player_push(player, baddy.x, baddy.y)
             await self.server.combat_manager.apply_damage(
-                player, baddy.damage, knockback_x, knockback_y,
+                player, baddy.damage, hurt_dx, hurt_dy,
                 DamageType.HURT_NPC, None
             )
 

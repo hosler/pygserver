@@ -245,7 +245,12 @@ class Account:
         account.colors = overlay_colors(data.get('colors', ()))
         account.max_hearts = data.get('max_hearts', 3.0)
         account.hearts = data.get('hearts', 3.0)
-        account.rupees = data.get('rupees', 0)
+        # FlatFileAccountLoader.cpp:262-270: the loaded count is clamped to
+        # 0..999,999,999.
+        try:
+            account.rupees = max(0, min(int(data.get('rupees', 0)), 999_999_999))
+        except (TypeError, ValueError):
+            account.rupees = 0
         account.bombs = data.get('bombs', 0)
         # arrows default must match the dataclass/GServer default of 5; a 0
         # here silently disables the whole arrow-relay path for the account.
@@ -482,6 +487,7 @@ class AccountManager:
         writing its default state would wipe the stored one.
         """
         return (getattr(player, 'account_loaded', False) is True
+                and getattr(player, 'account_save_blocked', False) is not True
                 and bool(player.connection_type & PLTYPE.ANYCLIENT))
 
     def save_player(self, player: 'Player') -> bool:

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Optional, List, Dict, Tuple, Set
 from .attachments import absolute_position
 from .config import ServerConfig
 
-from .protocol.constants import PLO, PLPROP, LevelItemType
+from .protocol.constants import GRALATS_MAX, PLO, PLPROP, PLPROP_GRALATS2, LevelItemType
 from .protocol.packets import (
     PacketBuilder,
     build_default_weapon,
@@ -213,7 +213,8 @@ class ItemManager:
                          item_type: LevelItemType,
                          despawn_time: Optional[float] = None,
                          exclude_player_id: Optional[int] = None,
-                         layer: int = 0) -> Optional[LevelItem]:
+                         layer: int = 0,
+                         relay: Optional[bytes] = None) -> Optional[LevelItem]:
         """
         Spawn an item on a level.
 
@@ -254,7 +255,7 @@ class ItemManager:
         self._items[level_name][item_id] = item
 
         # Broadcast to level
-        packet = build_item_add(x, y, item_type.value)
+        packet = relay or build_item_add(x, y, item_type.value)
         exclude = {exclude_player_id} if exclude_player_id is not None else None
         await self.server.broadcast_to_level(level_name, packet, exclude=exclude)
 
@@ -408,8 +409,12 @@ class ItemManager:
         props_to_send = {}
 
         if attr == 'rupees':
-            player.rupees = min(player.rupees + value, 9999)
+            # PlayerClient::addItem (PlayerClient.cpp:2274-2280) sets
+            # GRALATS2, clamped to 999,999,999 (PlayerProps.cpp:1118-1129),
+            # which marks GRALATS too: both go back, in id order.
+            player.rupees = max(0, min(player.rupees + value, GRALATS_MAX))
             props_to_send[PLPROP.RUPEESCOUNT] = player.rupees
+            props_to_send[PLPROP_GRALATS2] = player.rupees
         elif attr == 'hearts':
             player.hearts = min(player.hearts + value, player.max_hearts)
             props_to_send[PLPROP.CURPOWER] = int(player.hearts * 2)
@@ -690,6 +695,7 @@ class ItemManager:
             PLPROP.RUPEESCOUNT: player.rupees,
             PLPROP.ARROWSCOUNT: player.arrows,
             PLPROP.BOMBSCOUNT: player.bombs,
+            PLPROP_GRALATS2: player.rupees,     # PlayerClient.cpp:2024
         })
         gold, red, blue, green = (int(LevelItemType.GOLDRUPEE) in allowed,
                                   int(LevelItemType.REDRUPEE) in allowed,

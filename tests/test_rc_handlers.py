@@ -64,8 +64,10 @@ class TestWarpPlayerWireFormat:
         session = RCSession(player=player, rights=PLPERM.WARPTOPLAYER)
         mock_server.get_player.return_value = player
 
-        # Build packet: player_id=2, x=-10 (signed), y=-20 (signed)
-        payload = PacketBuilder().write_gshort(2).write_gchar_signed(-10).write_gchar_signed(-20).write_string("origin").build()
+        # Build packet: player_id=2, x=-10 (signed), y=-20 (signed). The
+        # bytes are (value + 32) & 0xFF, which readGChar reads back signed.
+        payload = (PacketBuilder().write_gshort(2).write_byte((-10 + 32) & 0xFF)
+                   .write_byte((-20 + 32) & 0xFF).write_string("origin").build())
 
         async def main():
             await rc._handle_warp_player(session, payload)
@@ -207,6 +209,7 @@ class TestPlayerBanSetWireFormat:
         from pygserver.protocol.constants import PLPERM
 
         mock_server = MagicMock()
+        mock_server.players = {}             # the account is not online
         mock_server.account_manager = MagicMock()
         account = MagicMock()
         account.account_name = "player1"

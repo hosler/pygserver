@@ -133,17 +133,30 @@ class Level:
         # NPC definitions (parsed from file: {x, y, image, code})
         self._npc_defs: List[Dict] = []
 
+        # HEIGHTS: 81 values (a 9x9 grid) or none (LevelLoader.cpp:727-758,
+        # :928-943). The reference only sends them as PLO_BOARDHEIGHTS for a
+        # gmap segment whose gmap defines terrain (Level.cpp:437-441,
+        # PlayerClient.cpp:1525); pygserver models no gmap terrain, so no
+        # client is sent them. They are kept so a saved level keeps them.
+        self.heights: List[float] = []
+
+        # True once links to missing level files were dropped (see
+        # drop_missing_links), so a level is checked once.
+        self.links_checked = False
+
         # Non-empty directives outside the supported file sections. Keeping
         # these makes serialization reject data it would otherwise discard.
         self._unsupported_features: List[str] = []
 
     @classmethod
-    def load(cls, file_path: str) -> 'Level':
+    def load(cls, file_path: str, level_exists=None) -> 'Level':
         """
         Load a level from a .nw file.
 
         Args:
             file_path: Path to the .nw level file
+            level_exists: name -> bool; when given, links whose destination
+                level file does not exist are dropped (drop_missing_links)
 
         Returns:
             Loaded Level instance
@@ -158,7 +171,7 @@ class Level:
             with open(file_path, 'rb') as f:
                 data = f.read()
 
-            level._parse_level_data(data)
+            level._parse_level_data(data, level_exists)
             level.mod_time = file_mod_time(file_path)
             logger.debug(f"Loaded level {name} from {file_path}")
 
@@ -285,6 +298,18 @@ class Level:
                 code, "NPCEND",
             ))
 
+        if self.heights:
+            # Level::saveLevel writes no HEIGHTS (Level.cpp:999-1132), so a
+            # level it saves loses them; written here, as both loaders read
+            # them back (LevelLoader.cpp:928-943), the level round-trips.
+            if len(self.heights) != level_binary.HEIGHT_COUNT:
+                raise ValueError(f"{len(self.heights)} heights; needs 81")
+            lines.append("HEIGHTS")
+            for row in range(9):
+                lines.append(','.join(repr(float(value))
+                                      for value in self.heights[row * 9:row * 9 + 9]))
+            lines.append("HEIGHTSEND")
+
         for baddy in self._baddies:
             required = ('x', 'y', 'type', 'verses')
             if any(key not in baddy for key in required):
@@ -327,12 +352,15 @@ class Level:
         self.file_path = str(target)
         return target
 
-    def _parse_level_data(self, data: bytes):
+    def _parse_level_data(self, data: bytes, level_exists=None):
         """Dispatch on the 8-byte magic, never the file suffix
         (LevelLoader.cpp:273-278): GLEVNW01 is the text format, GR-* and Z3-*
         the binary ones. Any other magic loads as a blank level, as the
         reference does (the file is accepted, no section is read). Data
-        shorter than the magic raises LevelLoadError (:264-265)."""
+        shorter than the magic raises LevelLoadError (:264-265).
+
+        With `level_exists`, links to missing level files are then dropped,
+        whichever reader ran (drop_missing_links)."""
         if len(data) < 8:
             raise LevelLoadError(
                 f"level data is {len(data)} bytes; needs the 8-byte version header")
@@ -347,6 +375,25 @@ class Level:
             self._board_changes.clear()
         else:
             logger.warning(f"Level {self.name}: unknown version header {magic!r}; loaded blank")
+        if level_exists is not None:
+            self.drop_missing_links(level_exists)
+
+    def drop_missing_links(self, level_exists) -> int:
+        """Drop every link whose destination is not a level file, as both
+        reference readers do while loading (`fileSystem.has(LEVEL, destLevel)`,
+        LevelLoader.cpp:629-630 binary, :845-846 text). No link form is
+        exempt; the name is matched exactly, case included (FileSystem.cpp:
+        338-357 looks it up by exact file name). `level_exists` is that
+        lookup (LevelManager.has_level_file). Returns how many were dropped."""
+        kept = [link for link in self._links
+                if level_exists(str(link.get('dest_level', '')))]
+        dropped = len(self._links) - len(kept)
+        if dropped:
+            logger.debug("Level %s: dropped %d link(s) to missing levels",
+                         self.name, dropped)
+        self._links = kept
+        self.links_checked = True
+        return dropped
 
     def _parse_nw_file(self, data: bytes):
         """
@@ -494,6 +541,16 @@ class Level:
                 self._baddies.append({
                     'x': bx, 'y': by, 'type': btype, 'verses': verses,
                 })
+
+            elif section == 'HEIGHTS':
+                # LevelLoader.cpp:928-943: rows up to HEIGHTSEND, kept only
+                # when they hold exactly 81 values.
+                rows = []
+                while i < n and lines[i].strip() != 'HEIGHTSEND':
+                    rows.append(lines[i].rstrip('\r\n').encode('latin-1', 'replace'))
+                    i += 1
+                i += 1  # skip HEIGHTSEND
+                self.heights = level_binary.height_values(rows)
 
             elif section not in ('GLEVNW01', 'BOARD'):
                 self._unsupported_features.append(stripped)
@@ -727,10 +784,12 @@ class Level:
         self.check_sparring_zone(npc.client_script)
 
     def check_sparring_zone(self, client_script: str):
-        """Cache the zone flag when an NPC is added or its script attached."""
-        # GServer-v2/server/src/level/Level.cpp:1563-1566: trim left, then
-        # test the client script prefix. The flag stays set after NPC removal.
-        if client_script.lstrip(' \t\r\n\v\f\xa7').startswith('sparringzone'):
+        """Cache the zone flag when an NPC is added or its script attached:
+        Level::addNPC marks the segment from npc->isSparringZone(), an exact
+        match (Level.cpp:1591-1595, NPC.cpp:779-781). The flag stays set
+        after NPC removal."""
+        from .npc import sparring_zone_script
+        if sparring_zone_script(client_script):
             self.is_sparring_zone = True
 
     def gmap_cell(self):
@@ -813,6 +872,10 @@ class LevelManager:
         self.levels_dir = levels_dir
         self._levels: Dict[str, Level] = {}
         self._paths: Optional[Dict[str, Path]] = None
+        # Bare names of the .gmap files under the level folder: a gmap is in
+        # the level category too (the shipped foldersconfig.txt files
+        # `level *.gmap`), so a link may name one.
+        self._gmap_names: set = set()
         self._last_scan = 0.0
         # The owning World, handed to every level this manager serves.
         self.world = None
@@ -828,9 +891,13 @@ class LevelManager:
         """
         if self._paths is None or refresh:
             paths: Dict[str, Path] = {}
+            gmaps = set()
             root = Path(self.levels_dir)
             if root.is_dir():
                 for path in sorted(root.rglob('*')):
+                    if path.suffix.lower() == '.gmap' and path.is_file():
+                        gmaps.add(path.name)
+                        continue
                     if path.is_file() and path.suffix.lower() in self.LEVEL_SUFFIXES:
                         if path.name in paths:
                             logger.warning(
@@ -839,8 +906,47 @@ class LevelManager:
                             continue
                         paths[path.name] = path
             self._paths = paths
+            self._gmap_names = gmaps
             self._last_scan = time.monotonic()
         return self._paths
+
+    def _lookup_with_rescan(self, lookup):
+        """`lookup(paths)` against the index; on a miss, rescan once if the
+        last scan is older than RESCAN_INTERVAL and try again."""
+        found = lookup(self.level_paths())
+        if found is None and time.monotonic() - self._last_scan >= self.RESCAN_INTERVAL:
+            found = lookup(self.level_paths(refresh=True))
+        return found
+
+    def has_level_file(self, name: str) -> bool:
+        """`fileSystem.has(FileCategory::LEVEL, name)` for the link check
+        (LevelLoader.cpp:629-630, :845-846): a level or gmap file of exactly
+        this name, case included, anywhere under the level folder. The
+        reference also accepts a path that exists relative to its working
+        directory (FileSystem.cpp:340-341); a link name is a bare file name
+        here, so that case is not taken."""
+        if not isinstance(name, str) or not name:
+            return False
+        return self._lookup_with_rescan(
+            lambda paths: True if name in paths or name in self._gmap_names
+            else None) is True
+
+    def find_level_path_nocase(self, name: str) -> Optional[Path]:
+        """`fs.infoi(FileCategory::LEVEL, name)` (FileSystem.cpp:463-475): the
+        level file of this exact bare name, compared case-insensitively, the
+        exact spelling preferred. No suffix is added."""
+        if not isinstance(name, str) or not name or '/' in name or '\\' in name:
+            return None
+        wanted = name.lower()
+
+        def lookup(paths):
+            if name in paths:
+                return paths[name]
+            for key in sorted(paths):
+                if key.lower() == wanted:
+                    return paths[key]
+            return None
+        return self._lookup_with_rescan(lookup)
 
     def find_level_path(self, name: str) -> Optional[Path]:
         """Resolve a level name (with or without extension) to its file."""
@@ -877,10 +983,15 @@ class LevelManager:
             return self._levels[name]
 
         level_path = self.find_level_path(name)
+        if level_path is not None and not level_path.is_file():
+            # Removed since the last scan (deletelevel, or by hand): a stale
+            # entry must not load as a blank level.
+            self.level_paths(refresh=True)
+            level_path = self.find_level_path(name)
         if level_path is None:
             return None
         try:
-            level = Level.load(str(level_path))
+            level = Level.load(str(level_path), self.has_level_file)
         except LevelLoadError as e:
             logger.warning(f"Refusing level {level_path}: {e}")
             return None
@@ -893,9 +1004,48 @@ class LevelManager:
         return self._levels.get(name)
 
     def add_level(self, level: Level):
-        """Add a level to the cache."""
+        """Add a level to the cache. A level read from a file under this
+        level folder without the link check (the server's start-up load) is
+        checked here, so every level from disk drops its links to missing
+        levels once."""
         level.world = self.world
+        if not level.links_checked and self._is_own_file(level.file_path):
+            level.drop_missing_links(self.has_level_file)
         self._levels[level.name] = level
+
+    def _is_own_file(self, file_path) -> bool:
+        if not file_path:
+            return False
+        try:
+            Path(file_path).resolve().relative_to(Path(self.levels_dir).resolve())
+            return True
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def loaded_levels_for_file(self, path) -> List[Level]:
+        """Every cached level read from `path` (compared after resolving)."""
+        try:
+            wanted = Path(path).resolve()
+        except (OSError, RuntimeError):
+            return []
+        found = []
+        for level in self._levels.values():
+            if level in found or not level.file_path:
+                continue
+            try:
+                if Path(level.file_path).resolve() == wanted:
+                    found.append(level)
+            except (OSError, RuntimeError):
+                continue
+        return found
+
+    def forget_level(self, level: Level) -> None:
+        """Drop `level` from the cache under every name it was cached as, and
+        re-index the folder (the reference's watcher erases a deleted level
+        from its list, Server.Init.cpp:438-442)."""
+        for key in [key for key, cached in self._levels.items() if cached is level]:
+            del self._levels[key]
+        self.level_paths(refresh=True)
 
     def get_all_levels(self) -> List[Level]:
         """Get all loaded levels."""

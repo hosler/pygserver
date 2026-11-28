@@ -181,6 +181,17 @@ def _charprop_target(code, table):
     return None
 
 
+def _integral_floor(value) -> int:
+    """DoubleAsIntegralFloor (CommonTypes.h:384-390): despite the name, a
+    truncation toward zero after a double-epsilon nudge away from zero, kept
+    to the int16 WholeTilePosition range."""
+    number = to_num(value)
+    if not math.isfinite(number):
+        return 0
+    number = number - _DBL_EPSILON if number < 0 else number + _DBL_EPSILON
+    return max(-32768, min(32767, int(number)))
+
+
 class _GS1ObjectRef:
     """A script object handle (getplayer()/getnpc()/players[i]/bombs[i]/...).
 
@@ -633,8 +644,8 @@ class GS1Host(Host):
         return ctx.player if ctx.player is not None else ctx.this_obj
 
     def _read_color_code(self, slot, args, ctx) -> str:
-        """#C<slot> as a VALUE resolves to the classic colour NAME of that
-        slot (mc_C -> getClassicColorName, Character.h:119), NOT the raw
+        """#C<slot> as a VALUE resolves to the colour NAME of that slot
+        (getColorNameFromId, Character.h:717-725), NOT the raw
         index and NOT "". This is what makes the real-corpus copy idiom
         `setcharprop #C0,#C0` round-trip through the name-based write side
         (_resolve_color) instead of zeroing the slot."""
@@ -642,9 +653,9 @@ class GS1Host(Host):
         colors = getattr(character, "colors", None) if character is not None else None
         if not isinstance(colors, list) or not (0 <= slot < len(colors)):
             return ""
-        idx = int(to_num(colors[slot]))
-        # out-of-enum values (HTML colours, 20+) have no classic name -> ""
-        return _CLASSIC_COLORS[idx] if 0 <= idx < len(_CLASSIC_COLORS) else ""
+        # Player.cpp:1650-1660 (37fff839): the slot's colour name, classic or
+        # HTML; "" past the HTML list.
+        return color_name_from_id(int(to_num(colors[slot])))
 
     # -- helpers -----------------------------------------------------------
     @staticmethod
@@ -742,6 +753,14 @@ class GS1Host(Host):
                         if math.isfinite(number) else 0)
         return level, tiles, None, (px, py, size[0], size[1])
 
+    def _tile_point(self, args, tiles):
+        """The point form's tile test position (GS1Functions.cpp:1116, 1194):
+        WholeTilePosition from DoubleAsIntegralFloor, which truncates after
+        an epsilon nudge away from zero (CommonTypes.h:384-390), so -0.5 is
+        tile 0; then that tile's top-left pixel in the level's frame."""
+        return (_integral_floor(args[0]) * 16 - tiles.origin_px[0],
+                _integral_floor(args[1]) * 16 - tiles.origin_px[1])
+
     def _onwall(self, args, ctx, rect_form=False):
         """onwall(x,y) / onwall2(x,y,w,h): a wall tile, then (only for a
         script owned by an NPC) a player or ANOTHER NPC at the spot. A hit on
@@ -753,7 +772,9 @@ class GS1Host(Host):
             return 0.0
         level, tiles, point, rect = probe
         if point is not None:
-            if tiles.type_at_pixel(*point) in tiletypes.WALL_TYPES:
+            # The tile test uses the whole tile, the player and NPC tests the
+            # exact position (GS1Functions.cpp:1116-1137).
+            if tiles.type_at_pixel(*self._tile_point(args, tiles)) in tiletypes.WALL_TYPES:
                 return 1.0
         elif tiles.any_in_rect(*rect, tiletypes.WALL_TYPES):
             return 1.0
@@ -772,7 +793,7 @@ class GS1Host(Host):
         level, tiles, point, rect = probe
         # Water only, not lava, as collision.is_on_water_pixel.
         if point is not None:
-            wet = tiles.type_at_pixel(*point) == tiletypes.WATER
+            wet = tiles.type_at_pixel(*self._tile_point(args, tiles)) == tiletypes.WATER
         else:
             wet = tiles.any_in_rect(*rect, (tiletypes.WATER,))
         return 1.0 if wet else 0.0
@@ -811,8 +832,8 @@ class GS1Host(Host):
         # Whole-map tiles on a gmap, truncated in that frame (frame.py).
         tiles = collision.TileProbe(self.server, level)
         return float(tiles.tile_type(
-            collision.tile_of(to_num(args[0])) - tiles.origin_tiles[0],
-            collision.tile_of(to_num(args[1])) - tiles.origin_tiles[1]))
+            _integral_floor(args[0]) - tiles.origin_tiles[0],
+            _integral_floor(args[1]) - tiles.origin_tiles[1]))
 
     def _playersays(self, args, ctx, contains):
         # playersays(text) / playersays(index,text) — GS1Functions.cpp:963.
@@ -1107,6 +1128,62 @@ _CLASSIC_COLORS = (
     "darkpurple", "lightgray", "gray", "black", "transparent",
 )
 _CLASSIC_COLOR_INDEX = {name: i for i, name in enumerate(_CLASSIC_COLORS)}
+
+# HTMLColors (Character.h:229-385, names :387-543): colour ids 20 and up.
+_HTML_COLORS = (
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige",
+    "bisque", "black", "blanchedalmond", "blue", "blueviolet", "brown",
+    "burlywood", "cadetblue", "chartreuse", "chocolate", "coral",
+    "cornflowerblue", "cornsilk", "crimson", "cyan", "darkblue", "darkcyan",
+    "darkgoldenrod", "darkgray", "darkgreen", "darkgrey", "darkkhaki",
+    "darkmagenta", "darkolivegreen", "darkorange", "darkorchid", "darkred",
+    "darksalmon", "darkseagreen", "darkslateblue", "darkslategray",
+    "darkslategrey", "darkturquoise", "darkviolet", "deeppink",
+    "deepskyblue", "dimgray", "dimgrey", "dodgerblue", "feldspar",
+    "firebrick", "floralwhite", "forestgreen", "fuchsia", "gainsboro",
+    "ghostwhite", "gold", "goldenrod", "gray", "green", "greenyellow",
+    "grey", "honeydew", "hotpink", "indianred", "indigo", "ivory", "khaki",
+    "lavender", "lavenderblush", "lawngreen", "lemonchiffon", "lightblue",
+    "lightcoral", "lightcyan", "lightgoldenrodyellow", "lightgray",
+    "lightgreen", "lightgrey", "lightpink", "lightsalmon", "lightseagreen",
+    "lightskyblue", "lightslateblue", "lightslategray", "lightslategrey",
+    "lightsteelblue", "lightyellow", "lime", "limegreen", "linen", "magenta",
+    "maroon", "mediumaquamarine", "mediumblue", "mediumorchid",
+    "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen",
+    "mediumturquoise", "mediumvioletred", "midnightblue", "mintcream",
+    "mistyrose", "moccasin", "navajowhite", "navy", "oldlace", "olive",
+    "olivedrab", "orange", "orangered", "orchid", "palegoldenrod",
+    "palegreen", "paleturquoise", "palevioletred", "papayawhip", "peachpuff",
+    "peru", "pink", "plum", "powderblue", "purple", "red", "rosybrown",
+    "royalblue", "saddlebrown", "salmon", "sandybrown", "seagreen",
+    "seashell", "sienna", "silver", "skyblue", "slateblue", "slategray",
+    "slategrey", "snow", "springgreen", "steelblue", "tan", "teal",
+    "thistle", "tomato", "turquoise", "violet", "violetred", "wheat",
+    "white", "whitesmoke", "yellow", "yellowgreen",
+)
+_HTML_COLOR_INDEX = {name: i for i, name in enumerate(_HTML_COLORS)}
+
+
+def color_id_from_name(name: str) -> int:
+    """getColorIdFromName (Character.h:727-735): a classic name, else an
+    HTML name + 20, matched case-insensitively; anything else is 0."""
+    for key in (name, name.lower()):
+        if key in _CLASSIC_COLOR_INDEX:
+            return _CLASSIC_COLOR_INDEX[key]
+    for key in (name, name.lower()):
+        if key in _HTML_COLOR_INDEX:
+            return _HTML_COLOR_INDEX[key] + len(_CLASSIC_COLORS)
+    return 0
+
+
+def color_name_from_id(color_id: int) -> str:
+    """getColorNameFromId (Character.h:717-725): 0-19 classic, 20+ HTML,
+    past the HTML list ""."""
+    if 0 <= color_id < len(_CLASSIC_COLORS):
+        return _CLASSIC_COLORS[color_id]
+    if 0 <= color_id - len(_CLASSIC_COLORS) < len(_HTML_COLORS):
+        return _HTML_COLORS[color_id - len(_CLASSIC_COLORS)]
+    return ""
 
 
 from .commands import _COMMANDS

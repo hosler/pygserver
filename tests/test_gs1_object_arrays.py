@@ -698,12 +698,12 @@ def test_player_field_writes_reach_the_owner_and_the_other_clients():
         PLPROP.X2: 33.0, PLPROP.Y2: 34.0, PLPROP.Z: 2, PLPROP.Z2: 2.0,
         PLPROP.CURPOWER: 2, PLPROP.MAGICPOINTS: 7, PLPROP.ALIGNMENT: 60,
         PLPROP.SPRITE: 1, PLPROP.RUPEESCOUNT: 99, PLPROP.SWORDPOWER: 2,
-        PLPROP.KILLSCOUNT: 4}
+        PLPROP.KILLSCOUNT: 4, 83: 99}       # GRALATS2 too (Player.cpp:1424-1426)
     assert bob._gs1_dirty_props == {} and len(bob.sent) == 1
     assert bob.sent == [build_player_props(expected)]
     # others get the same props minus the owner-only inventory counters, with
     # gear in its (power, image) form
-    public = {k: v for k, v in expected.items() if k != PLPROP.RUPEESCOUNT}
+    public = {k: v for k, v in expected.items() if k not in (PLPROP.RUPEESCOUNT, 83)}
     public[PLPROP.SWORDPOWER] = (2, "sword2.png")
     assert server.broadcasts == [("lvl", build_other_player_props(2, public))]
     assert server.excluded == [{2}]

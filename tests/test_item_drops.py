@@ -120,7 +120,8 @@ def test_reference_worked_example_bytes():
         ("a.nw", b"\x36\x61\x70\x22\n", None)]       # no exclusion: the dier sees it
     assert (player.rupees, player.arrows, player.bombs) == (70, 10, 5)
     player.send_props.assert_awaited_once_with({
-        PLPROP.RUPEESCOUNT: 70, PLPROP.ARROWSCOUNT: 10, PLPROP.BOMBSCOUNT: 5})
+        PLPROP.RUPEESCOUNT: 70, PLPROP.ARROWSCOUNT: 10, PLPROP.BOMBSCOUNT: 5,
+        83: 70})
     assert rig.items() == [(LevelItemType.REDRUPEE, 32.5, 40.0)]
 
 
@@ -132,11 +133,13 @@ def test_deduction_goes_to_the_dying_player_only_in_the_reference_encoding():
     rig.death(player)
     # gralats 200-100, arrows 10-10, bombs 5-5.
     player.send_props.assert_awaited_once_with({
-        PLPROP.RUPEESCOUNT: 100, PLPROP.ARROWSCOUNT: 0, PLPROP.BOMBSCOUNT: 0})
-    # PLO_PLAYERPROPS (9), GRALATS gint3(100), ARROWS gchar, BOMBS gchar
-    # (PlayerClient.cpp:1938).
+        PLPROP.RUPEESCOUNT: 100, PLPROP.ARROWSCOUNT: 0, PLPROP.BOMBSCOUNT: 0,
+        83: 100})
+    # PLO_PLAYERPROPS (9), GRALATS gint3(100), ARROWS gchar, BOMBS gchar,
+    # GRALATS2 gint5(100) (PlayerClient.cpp:2024, 33696b28).
     assert build_player_props(player.send_props.await_args.args[0]) == (
-        g(9) + g(3) + g(0) + g(0) + g(100) + g(4) + g(0) + g(5) + g(0) + b"\n")
+        g(9) + g(3) + g(0) + g(0) + g(100) + g(4) + g(0) + g(5) + g(0)
+        + g(83) + g(0) * 4 + g(100) + b"\n")
     # Every other packet is an ITEMADD through the level broadcast, never excluded.
     assert rig.sent and all(
         packet[:1] == g(22) and exclude is None for _name, packet, exclude in rig.sent)

@@ -27,6 +27,14 @@ FUNTIMES_PYGSERVER = Path(__file__).resolve().parents[2] / "funtimes-pygserver"
 
 
 def level_with(tmp_path, name, links=(), signs=None):
+    """A level file with these links and signs, loaded. Every link
+    destination gets a blank level file first when it has none, as the
+    reference drops links to missing levels at load (LevelLoader.cpp:845-846);
+    a test that wants a missing destination deletes it after loading."""
+    for link in links:
+        destination = tmp_path / link["dest_level"]
+        if not destination.exists():
+            destination.write_text(Level(link["dest_level"]).serialize(), encoding="latin-1")
     level = Level(name)
     level._links.extend(links)
     level._signs.update(signs or {})
@@ -329,8 +337,14 @@ def test_each_direction_probes_its_own_offset(tmp_path, prop, from_px, to_px, fi
 
 def test_a_link_to_a_missing_level_does_nothing(tmp_path):
     """PlayerClient.cpp:1892: an unloadable destination is not a hit and
-    sends no PLO_WARPFAILED. Mutation: warping or answering fails."""
-    server, player = link_walk(tmp_path, links=({**DOOR, "dest_level": "nowhere.nw"},))
+    sends no PLO_WARPFAILED. Mutation: warping or answering fails. The
+    destination is removed after the level loaded (a link to a missing file
+    is dropped at load, LevelLoader.cpp:845-846)."""
+    server, player = make_world(tmp_path, links=({**DOOR, "dest_level": "nowhere.nw"},))
+    assert len(player.level.get_links()) == 1
+    (tmp_path / "nowhere.nw").unlink()
+    stand(player, 17.0, 10.0, 3)
+    move(player, (PLPROP.X2, 17.0625))
     assert player.level.name == "a.nw"
     assert PLO.WARPFAILED not in ids(player)
 
@@ -429,12 +443,14 @@ def test_on_a_gmap_a_probable_map_link_on_a_row_seam_is_skipped(tmp_path, dest_x
 def test_the_warp_passes_the_destinations_last_left_time(tmp_path, monkeypatch, left_at, board_resent):
     """getLevelLastEnteredTimeForWarping (PlayerClient.cpp:1887,1903) is the
     client time of the warp: a destination left BEFORE its file time gets its
-    board again (:1471), one left after does not. Mutation: passing no time
-    (the plain server warp, which counts as the level's own time) skips the
-    board in the first row and fails it."""
+    board again (:1518), one left after does not. Mutation: passing no time
+    (a plain server warp, which always gets the board) fails the second row."""
     from pygserver import level_cache
     monkeypatch.setattr(level_cache, "clock", lambda: left_at)
     server, player = make_world(tmp_path)
+    # A logged-in client: before that the client's time is ignored
+    # (PlayerClient.cpp:1488).
+    player.level_loaded = True
     run(player.warp("b.nw", 30, 30))
     run(player.warp("a.nw", 30, 30))
     player.send_raw.reset_mock()

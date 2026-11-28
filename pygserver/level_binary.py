@@ -18,6 +18,7 @@ truncated or hostile file ends the loop instead of allocating.
 Strings here are latin-1 text, like the text level parser.
 """
 
+import re
 from typing import Dict, List
 
 # Layer index 0 holds the base board; layers above it are 0xFFFF where empty
@@ -195,8 +196,8 @@ def _read_tiles(stream: _Stream, bits: int, layers: int, level) -> None:
 
 
 def _read_links(stream: _Stream, level) -> None:
-    """loadBinaryLinks (:602-635). Links to missing level files are dropped by
-    the reference; like the text reader here, that check is not made."""
+    """loadBinaryLinks (:602-635). A link to a missing level file (:629-630)
+    is dropped afterwards, for both readers, by Level.drop_missing_links."""
     while not stream.finished():
         line = stream.line()
         if not line or line == b"#":
@@ -306,6 +307,34 @@ def _read_signs(stream: _Stream, level) -> None:
         level._signs[key] = decode_sign_text(line[2:])
 
 
+# strtod's decimal and inf/nan forms, matched as a prefix (StringUtils.h:1382-1409:
+# whatever strtod reads from the trimmed token, 0.0 when it reads nothing).
+_HEIGHT_NUMBER = re.compile(
+    rb"[+-]?(?:inf(?:inity)?|nan|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)",
+    re.IGNORECASE)
+HEIGHT_COUNT = 81          # a 9x9 grid (LevelLoader.cpp:751, :937)
+
+
+def height_value(token: bytes) -> float:
+    """string::toDouble(string::trim(token)) as the height readers use it."""
+    match = _HEIGHT_NUMBER.match(token.strip())
+    if match is None:
+        return 0.0
+    try:
+        return float(match.group(0))
+    except ValueError:
+        return 0.0
+
+
+def height_values(rows) -> List[float]:
+    """The HEIGHTS rows as the reference keeps them (LevelLoader.cpp:743-756,
+    :930-942): every non-empty comma-separated token of every row, and the
+    whole list dropped unless it holds exactly 81 values."""
+    values = [height_value(token) for row in rows
+              for token in row.split(b",") if token]
+    return values if len(values) == HEIGHT_COUNT else []
+
+
 def _read_heights(stream: _Stream, level) -> None:
     """loadBinaryHeights (:727-758): optional HEIGHTS block of 81 values."""
     if stream.finished():
@@ -314,12 +343,7 @@ def _read_heights(stream: _Stream, level) -> None:
     if stream.line() != b"HEIGHTS":
         stream.pos = start
         return
-    count = 0
-    for row in stream.lines_until(b"HEIGHTSEND"):
-        count += len([v for v in row.split(b",") if v])
-    # pygserver keeps no height map: refuse to rewrite the level without it.
-    if count == 81:
-        level._unsupported_features.append("HEIGHTS")
+    level.heights = height_values(stream.lines_until(b"HEIGHTSEND"))
 
 
 def is_binary_magic(magic: bytes) -> bool:

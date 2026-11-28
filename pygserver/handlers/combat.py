@@ -2,8 +2,8 @@
 
 import logging
 
-from ..protocol.constants import PLI
-from ..protocol.packets import PacketReader
+from ..protocol.constants import PLI, PLO
+from ..protocol.packets import PacketReader, build_relay
 from .registry import handles
 
 logger = logging.getLogger(__name__)
@@ -18,16 +18,19 @@ class CombatHandlers:
         if not self.level:
             return
         reader = PacketReader(data)
-        x = reader.read_gchar() / 2.0
-        y = reader.read_gchar() / 2.0
+        # PlayerClientPackets.cpp:224: readGUChar() % 128 for the position.
+        x = (reader.read_gchar() % 128) / 2.0
+        y = (reader.read_gchar() % 128) / 2.0
         # FourPlay TClient.cpp:1661-1680: retain the player-owner bit.
         # GServer-v2 msgPLI_BOMBADD relays the already compensated ticks.
         power = (reader.read_gchar() & 0x0f) if reader.remaining() else 1
         timer_ticks = reader.read_gchar() if reader.remaining() else 59
 
         if hasattr(self.server, 'combat_manager'):
+            # :244: the relay is the received bytes behind the sender's id.
             await self.server.combat_manager.handle_bomb_add(
-                self, x, y, power, timer_ticks=timer_ticks)
+                self, x, y, power, timer_ticks=timer_ticks,
+                relay=build_relay(PLO.BOMBADD, data, self.id))
 
     @handles(PLI.BOMBDEL)
     async def _handle_bomb_del(self, data: bytes):
@@ -39,7 +42,8 @@ class CombatHandlers:
         y = reader.read_gchar() / 2.0
 
         if hasattr(self.server, 'combat_manager'):
-            await self.server.combat_manager.handle_bomb_del(self, x, y)
+            await self.server.combat_manager.handle_bomb_del(
+                self, x, y, relay=build_relay(PLO.BOMBDEL, data))   # :255
 
     @handles(PLI.ARROWADD)
     async def _handle_arrow_add(self, data: bytes):
@@ -56,10 +60,13 @@ class CombatHandlers:
         y = reader.read_gchar() / 2.0
         flags = reader.read_gchar() if reader.remaining() else (int(self.direction) & 0x03)
         sprite = reader.read_gchar() if reader.remaining() else 0
-        power = reader.read_gchar() if reader.remaining() else 1
+        # PlayerClientPackets.cpp:300: power is an int8_t readGChar.
+        power = reader.read_gchar_signed() if reader.remaining() else 1
 
         if hasattr(self.server, 'combat_manager'):
-            await self.server.combat_manager.handle_arrow_add(self, x, y, flags, sprite, power)
+            await self.server.combat_manager.handle_arrow_add(
+                self, x, y, flags, sprite, power,
+                relay=build_relay(PLO.ARROWADD, data, self.id))     # :308
 
     @handles(PLI.FIRESPY)
     async def _handle_fire_spy(self, data: bytes):
@@ -71,7 +78,9 @@ class CombatHandlers:
         length_power = reader.read_gchar()
 
         if hasattr(self.server, 'combat_manager'):
-            await self.server.combat_manager.handle_fire_spy(self, length_power)
+            await self.server.combat_manager.handle_fire_spy(
+                self, length_power,
+                relay=build_relay(PLO.FIRESPY, data, self.id))      # :329
 
     @handles(PLI.THROWCARRIED)
     async def _handle_throw_carried(self, data: bytes):
@@ -99,7 +108,7 @@ class CombatHandlers:
         clamps negative values to 0, silently dropping all left/up knockback.
         """
         reader = PacketReader(data)
-        target_id = reader.read_gshort()
+        target_id = reader.read_unsigned_gshort()
         hurt_dx = reader.read_gchar_signed()
         hurt_dy = reader.read_gchar_signed()
         power = reader.read_gchar() if reader.remaining() else 1
@@ -164,9 +173,10 @@ class CombatHandlers:
         if not self.level:
             return
         reader = PacketReader(data)
-        power = reader.read_gchar() / 2.0
-        x = reader.read_gchar() / 2.0
-        y = reader.read_gchar() / 2.0
+        # PlayerClientPackets.cpp:1035-1036: all three are signed readGChar.
+        power = reader.read_gchar_signed() / 2.0
+        x = reader.read_gchar_signed() / 2.0
+        y = reader.read_gchar_signed() / 2.0
         npc_id = reader.read_gint3() if reader.remaining() else None
 
         if hasattr(self.server, 'combat_manager'):

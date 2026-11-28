@@ -14,7 +14,8 @@ import struct
 
 from .gs2 import parse_csv_tolerant
 from .npc_motion import send_move_packets
-from .protocol.constants import NPCPROP, PLPROP, PLO
+from .lookup import player_by_name
+from .protocol.constants import NPCPROP, PLPROP, PLO, PLTYPE
 from .protocol.packets import (
     PacketBuilder,
     build_npc_weapon_del,
@@ -65,7 +66,7 @@ async def _setlevelgroup(server, player, fields, action):
 async def _setplayergroup(server, player, fields, action):
     if len(fields) < 2:
         return False
-    target = server.get_player_by_name(fields[1])
+    target = player_by_name(server, fields[1], PLTYPE.ANYCLIENT)
     if target is not None:
         target.group = fields[2] if len(fields) > 2 else ""
     return True
@@ -143,7 +144,7 @@ async def _setguild(server, player, fields, action):
         return True
     target = player
     if len(fields) > 2 and fields[2]:
-        target = server.get_player_by_name(fields[2])
+        target = player_by_name(server, fields[2], PLTYPE.ANYCLIENT)
     if target is not None:
         guild = fields[1]
         nickname = target.nickname.split("(", 1)[0].strip()

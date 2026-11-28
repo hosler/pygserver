@@ -5,9 +5,12 @@ Defines server settings and paths.
 """
 
 import logging
+import math
 import os
+import re
 import secrets
 import stat
+import struct
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple
 from pathlib import Path
@@ -140,6 +143,68 @@ def _uint_setting(key: str, text: str, bits: int = 32) -> int:
     return 0
 
 
+_FROM_CHARS_FLOAT = re.compile(
+    r'-?(?:(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|inf(?:inity)?|nan(?:\([0-9A-Za-z_]*\))?)',
+    re.IGNORECASE)
+
+
+def _float_setting(text: str) -> float:
+    """Settings::get<float> (Settings.h:229-243): string::toFloat
+    (StringUtils.h:1352-1376) is std::from_chars over the whole value, so
+    anything it cannot read to the end (a leading '+', inner spaces, a unit)
+    reads as 0. The result is a 32-bit float: `inf`/`infinity` and
+    `nan`/`nan(...)` read as themselves, a finite value outside the float
+    range as 0 (from_chars reports result_out_of_range and the value is
+    never set; the reference reads an uninitialised float there)."""
+    text = text.strip()
+    if not _FROM_CHARS_FLOAT.fullmatch(text):
+        return 0.0
+    lowered = text.lstrip('-').lower()
+    if lowered.startswith('nan'):
+        return math.nan
+    if lowered.startswith('inf'):
+        return -math.inf if text.startswith('-') else math.inf
+    try:
+        value = struct.unpack('<f', struct.pack('<f', float(text)))[0]
+    except (OverflowError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or (value == 0.0 and float(text) != 0.0):
+        return 0.0          # overflow, or underflow to zero
+    return value
+
+
+def _coordinate_setting(text: str) -> float:
+    """A configured tile coordinate (`startx`, `starty`, `unstickmex`,
+    `unstickmey`): read as Settings::get<float>, but a non-finite value (an
+    `inf` or `nan` text) is 0 so no player position is ever NaN or infinite.
+    Divergence: the reference would carry it into the warp."""
+    value = _float_setting(text)
+    return value if math.isfinite(value) else 0.0
+
+
+#: Options read with _coordinate_setting.
+COORDINATE_OPTIONS = frozenset(('startx', 'starty', 'unstickmex', 'unstickmey'))
+
+
+def coordinate_text_valid(text: str) -> bool:
+    """Whether `text` reads as a finite float the way the file loader reads
+    it; the RC option editor refuses anything else instead of storing 0."""
+    text = text.split('#', 1)[0].strip()
+    return (bool(_FROM_CHARS_FLOAT.fullmatch(text))
+            and math.isfinite(_float_setting(text)))
+
+
+def _int_setting(text: str) -> int:
+    """Settings::get<int> (Settings.h:203-221): string::toNumber<int>
+    (StringUtils.h:1319-1345), from_chars base 10 over the whole value; a
+    value it cannot read to the end, or one out of the int32 range, is 0."""
+    text = text.strip()
+    if not re.fullmatch(r'-?\d+', text):
+        return 0
+    value = int(text)
+    return value if -(1 << 31) <= value < (1 << 31) else 0
+
+
 def _true_false_or_default(value: str, default: bool) -> bool:
     """Settings.h:208-216: only the words true/false count; else the default."""
     word = value.strip().lower()
@@ -189,6 +254,12 @@ class ServerConfig:
     start_level: str = "onlinestartlocal.nw"
     start_x: float = 30.0
     start_y: float = 30.5
+    # The safe place a player is moved to (deletelevel, a failed client warp,
+    # `unstick`): SettingCache declarations, Server.h:120-122.
+    unstickmelevel: str = "onlinestartlocal.nw"
+    unstickmex: float = 30.0
+    unstickmey: float = 30.5
+    unstickmetime: int = 30
 
     # Gameplay
     max_players: int = 100
@@ -308,6 +379,12 @@ class ServerConfig:
     # Player.cpp:701: `onlystaff` refuses every non-staff login and makes the
     # list server report HQ level 0 (ServerList.cpp:276,479).
     onlystaff: bool = False
+    # Server.h:180-181: guest (`pc:<id>`) accounts are load-only unless
+    # `saveguestaccounts`; `allowguestaccountconversion` saves one under its
+    # real name once it has one (FlatFileAccountLoader.cpp:603-614). Parsed
+    # only: pygserver has no device-id guest login.
+    saveguestaccounts: bool = False
+    allowguestaccountconversion: bool = True
     # Server.h:139: client-sent `server.` flag sets and deletes are dropped
     # (PlayerClientPackets.cpp:665,707).
     dontaddserverflags: bool = False
@@ -499,9 +576,15 @@ class ServerConfig:
                         elif key == 'startlevel':
                             config.start_level = value
                         elif key == 'startx':
-                            config.start_x = float(scalar)
+                            config.start_x = _coordinate_setting(scalar)
                         elif key == 'starty':
-                            config.start_y = float(scalar)
+                            config.start_y = _coordinate_setting(scalar)
+                        elif key == 'unstickmelevel':
+                            config.unstickmelevel = scalar
+                        elif key in ('unstickmex', 'unstickmey'):
+                            setattr(config, key, _coordinate_setting(scalar))
+                        elif key == 'unstickmetime':
+                            config.unstickmetime = _int_setting(scalar)
                         elif key == 'maxplayers':
                             config.max_players = int(scalar)
                         elif key == 'gmaps':
@@ -532,6 +615,9 @@ class ServerConfig:
                                 g.strip() for g in value.split(',') if g.strip()]
                         elif key == 'putnpcenabled':
                             config.putnpc_enabled = scalar.lower() == 'true'
+                        elif key == 'allowguestaccountconversion':
+                            config.allowguestaccountconversion = (
+                                _true_false_or_default(scalar, True))
                         elif key == 'sendplayertriggers':
                             # Settings.h:208-216: only the words true/false
                             # count; anything else keeps the default (true).
@@ -596,6 +682,7 @@ class ServerConfig:
                             'defaultweapons', 'enableexbodycolors',
                             'normaladminscanchangegralats',
                             'onlystaff', 'dontaddserverflags',
+                            'saveguestaccounts',
                             'disableitemdropping', 'noexplosions',
                             'triggerhack_weapons', 'triggerhack_groups',
                             'triggerhack_guilds', 'triggerhack_rc',

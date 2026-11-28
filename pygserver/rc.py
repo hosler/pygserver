@@ -24,6 +24,7 @@ from .audience import SEND_TO_ALL_PROPS
 
 from .protocol.colors import colors_wire_width, normalize_colors
 from .protocol.constants import PLI, PLO, PLPROP, PLTYPE
+from .lookup import clients_holding_account, player_by_id, player_by_name
 from .protocol.packets import (
     PacketBuilder,
     PacketReader,
@@ -47,7 +48,8 @@ from reborn_protocol.props import PLAYER_PROPS, parse_prop_stream
 
 from .protocol.builders.admin import from_csv, guntokenize_text, to_csv
 from .protocol.parsers import _INBOUND_PROP_HANDLERS, _INBOUND_STREAM, _store
-from .config import OPTIONS_FILE_ENCODING, ServerConfig, atomic_write_text
+from .config import (COORDINATE_OPTIONS, OPTIONS_FILE_ENCODING, ServerConfig,
+                     atomic_write_text, coordinate_text_valid)
 from .level import ITEM_NAME_TO_ID
 from .text_safety import has_control_chars, sanitize_value, strip_control_chars
 
@@ -130,6 +132,8 @@ def _probe_option(key: str, value: str):
         except UnicodeEncodeError as exc:
             raise ValueError("unencodable option") from exc
         probe = _OptionProbe.from_file(path)
+    if key in COORDINATE_OPTIONS and not coordinate_text_valid(value):
+        raise ValueError("not a finite coordinate")
     fields = {name: val for name, val in probe._assigned.items()
               if name in _CONFIG_FIELDS and name not in ('aptime', 'options_path')}
     for val in list(fields.values()) + list(probe._aptime_assigned.values()):
@@ -486,7 +490,9 @@ class RCManager:
 
         # Build options string
         options = self._build_server_options_string()
-        packet = build_rc_server_options(options)
+        # PlayerRCPackets.cpp:51-55: no serveroptions.txt to read is answered
+        # with a bare PLO_RC_SERVEROPTIONSGET.
+        packet = build_rc_server_options(options or "")
         await session.player.send_raw(packet)
 
     async def _handle_server_options_set(self, session: RCSession, data: bytes):
@@ -530,11 +536,12 @@ class RCManager:
         await self._broadcast_rc_message(
             f"{session.player.account_name} has updated the server options.")
 
-    def _build_server_options_string(self) -> str:
+    def _build_server_options_string(self) -> Optional[str]:
         """serveroptions.txt as one toCSV row (PlayerRCPackets.cpp:50-57).
 
-        Read from the file the config came from; an in-memory config is
-        serialised the way ServerConfig.to_file would write it.
+        Read from the file the config came from; None when that file cannot
+        be read. An in-memory config is serialised the way
+        ServerConfig.to_file would write it.
         """
         config = self.server.config
         path = getattr(config, 'options_path', '')
@@ -544,7 +551,7 @@ class RCManager:
                 lines = Path(path).read_text(
                     encoding='latin-1').replace('\r', '').split('\n')
             except OSError:
-                lines = None
+                return None
         if lines is None:
             lines = (config.option_lines() if isinstance(config, ServerConfig)
                      else [])
@@ -730,9 +737,9 @@ class RCManager:
             return
 
         reader = PacketReader(data)
-        player_id = reader.read_gshort()
+        player_id = reader.read_unsigned_gshort()
 
-        player = self.server.get_player(player_id)
+        player = player_by_id(self.server, player_id, PLTYPE.ANYPLAYER)  # :521
         if player:
             props = self._build_player_props(player)
             packet = self._build_rc_player_props_packet(player, props)
@@ -757,7 +764,7 @@ class RCManager:
         if not self._valid_account_path(player_name):
             return
 
-        player = self.server.get_player_by_name(player_name)
+        player = player_by_name(self.server, player_name, PLTYPE.ANYCLIENT)  # :541
         if player:
             props = self._build_player_props(player)
             packet = self._build_rc_player_props_packet(player, props)
@@ -767,9 +774,9 @@ class RCManager:
         """Handle RC_PLAYERPROPSSET: [GUSHORT player id][RC prop stream]
         (PlayerRCPackets.cpp:206-231)."""
         reader = PacketReader(data)
-        player_id = reader.read_gshort()
+        player_id = reader.read_unsigned_gshort()
 
-        player = self.server.get_player(player_id)
+        player = player_by_id(self.server, player_id, PLTYPE.ANYPLAYER)  # :216
         if player is None:
             return
         target_name = player.account_name
@@ -785,7 +792,11 @@ class RCManager:
         player_name = reader.read_gstring()
         if not self._valid_account_path(player_name):
             return
-        player = self.server.get_player_by_name(player_name)
+        # :636 getPlayer(acc, PLTYPE_ANYCLIENT): a client still logging in
+        # holds the account too, and its later save would undo an edit made
+        # to the stored copy.
+        holders = clients_holding_account(self.server, player_name)
+        player = holders[0] if holders else None
         if player is not None and not self._is_game_client(player):
             player = None
         account_manager = getattr(self.server, 'account_manager', None)
@@ -1173,17 +1184,45 @@ class RCManager:
         if not self._valid_account_path(player_name):
             return
 
-        player = self.server.get_player_by_name(player_name)
-        if player:
-            # Reset to defaults
-            player.hearts = player.max_hearts
-            player.rupees = 0
-            player.bombs = 0
-            player.arrows = 0
-
-            await self._broadcast_rc_message(
-                f"{session.player.account_name} reset props for {player_name}"
-            )
+        # PlayerRCPackets.cpp:577-626: the account (the online player's, else
+        # the one on disk) becomes the default account under its own name; the
+        # RC fields survive: online time, comments, IP range, rights and
+        # folders, plus community name and email, which pygserver accounts do
+        # not hold. pygserver also keeps the password hash (local logins). An
+        # online player is told and dropped without its state being saved.
+        accounts = getattr(self.server, 'account_manager', None)
+        if accounts is None:
+            return
+        # :577 getPlayer(acc, PLTYPE_ANYCLIENT): game clients only, never an
+        # RC or NC connection of the same account. Every client holding the
+        # account is dropped, one still logging in included, and marked so
+        # its login can no longer turn its save on (:614-619 setLoaded(false)).
+        holders = clients_holding_account(self.server, player_name)
+        if not holders and not accounts._account_file_exists(player_name):
+            return
+        old = accounts.get_account(player_name, reload=not holders)
+        if old is None:
+            return
+        from .account import Account
+        fresh = Account(account_name=old.account_name)
+        fresh.password_hash = old.password_hash
+        fresh.online_time = old.online_time
+        fresh.comments = old.comments
+        fresh.admin_ip = old.admin_ip
+        fresh.admin_rights = old.admin_rights
+        fresh.folders = list(old.folders)
+        fresh.is_staff = old.is_staff
+        accounts._accounts[old.account_name.lower()] = fresh
+        accounts.save_account(fresh)
+        for player in holders:
+            player.account_save_blocked = True
+            player.account_loaded = False
+        for player in holders:
+            await player.disconnect(
+                f"Your account was reset by {session.player.account_name}")
+        await self._broadcast_rc_message(
+            f"{session.player.account_name} has reset the attributes of "
+            f"account: {player_name}")
 
     def _build_player_props(self, player: 'Player') -> Dict[int, Any]:
         """Build player properties dict for RC."""
@@ -1232,10 +1271,10 @@ class RCManager:
             return
 
         reader = PacketReader(data)
-        player_id = reader.read_gshort()
+        player_id = reader.read_unsigned_gshort()
         reason = reader.remaining().decode('latin-1', errors='replace')
 
-        player = self.server.get_player(player_id)
+        player = player_by_id(self.server, player_id, PLTYPE.ANYPLAYER)  # :241
         if player:
             await player.disconnect(reason)
             await self._broadcast_rc_message(
@@ -1251,14 +1290,14 @@ class RCManager:
             return
 
         reader = PacketReader(data)
-        player_id = reader.read_gshort()
+        player_id = reader.read_unsigned_gshort()
         # Half-tile units, signed (knockback-style GCHAR, not clamped to 0 -
         # a warp north/west of the origin needs negative values).
         x = reader.read_gchar_signed() / 2.0
         y = reader.read_gchar_signed() / 2.0
         level_name = reader.remaining().decode('latin-1', errors='replace')
 
-        player = self.server.get_player(player_id)
+        player = player_by_id(self.server, player_id, PLTYPE.ANYCLIENT)  # :805 getPlayer<PlayerClient>
         if player:
             await player.warp(level_name, x, y)
             await self._broadcast_rc_message(
@@ -1424,10 +1463,16 @@ class RCManager:
                 account.ban_reason = ban_reason
                 self.server.account_manager.save_account(account)
 
-        action = "banned" if is_banned else "unbanned"
+        # PlayerRCPackets.cpp:1083-1088: a newly banned online client is told
+        # and dropped (its state is still saved; no setLoaded(false) here).
+        if is_banned:
+            reason = guntokenize_text(ban_reason).replace("\r", "")
+            await self._kick_banned(
+                session, player_name,
+                f"{session.player.account_name} has banned you.  Reason: {reason}",
+                block_save=False)
         await self._broadcast_rc_message(
-            f"{session.player.account_name} {action} {player_name}: {ban_reason}"
-        )
+            f"{session.player.account_name} has set the ban of {player_name}")
 
     async def _handle_apply_reason(self, session: RCSession, data: bytes):
         """Ignore the deprecated packet (PlayerRCPackets.cpp:324)."""
@@ -1460,7 +1505,7 @@ class RCManager:
         # count x [GUCHAR len][chars] "name=value" pairs - not a
         # newline-delimited blob.
         reader = PacketReader(data)
-        count = reader.read_gshort()
+        count = reader.read_unsigned_gshort()
 
         if hasattr(self.server, 'server_flags'):
             for _ in range(count):
@@ -1601,7 +1646,28 @@ class RCManager:
             if account:
                 self._set_account_metadata(session, account, email, load_only,
                                            banned, ban_reason)
+                # PlayerRCPackets.cpp:758-766: with the ban right, a ban
+                # drops the online client, unsaved (setLoaded(false)).
+                if banned and session.has_right(RCRight.BAN):
+                    reason = "\r".join(from_csv(ban_reason))
+                    await self._kick_banned(
+                        session, account_name,
+                        f"{session.player.account_name} has banned you.  Reason: {reason}",
+                        block_save=True)
+                await self._broadcast_rc_message(
+                    f"{session.player.account_name} has modified the account: {account_name}")
         logger.info(f"Account {account_name} modified by {session.player.account_name}")
+
+    async def _kick_banned(self, session: RCSession, account_name: str,
+                           message: str, block_save: bool) -> None:
+        """Drop the game clients of a banned account (getPlayer(acc,
+        PLTYPE_ANYCLIENT), PlayerRCPackets.cpp:733, :1063); with `block_save`
+        their state is not saved (setLoaded(false), :763)."""
+        for player in clients_holding_account(self.server, account_name):
+            if block_save:
+                player.account_save_blocked = True
+                player.account_loaded = False
+            await player.disconnect(message)
 
     # =========================================================================
     # RC Communication Handlers
@@ -1876,10 +1942,10 @@ class RCManager:
             return
 
         reader = PacketReader(data)
-        player_id = reader.read_gshort()
+        player_id = reader.read_unsigned_gshort()
         message = reader.remaining().decode('latin-1', errors='replace')
 
-        player = self.server.get_player(player_id)
+        player = player_by_id(self.server, player_id, PLTYPE.ANYPLAYER)  # :311
         if player:
             from .protocol.packets import build_admin_message
             packet = build_admin_message(message)
@@ -2007,10 +2073,22 @@ class RCManager:
         filename = reader.read_gstring()
         file_data = reader.remaining()
 
+        # PlayerRCPackets.cpp:1314-1320: no data is answered before any
+        # rights check (pygserver's own browser and name checks run first).
+        if (session.file_browser_active and self._valid_browser_name(filename)
+                and not file_data):
+            await self._send_file_browser_message(
+                session,
+                f"No data received for {self._browser_path(session, filename)}")
+            return
         error = self._upload_error(session, filename, len(file_data))
         if error:
             await self._send_file_browser_message(session, error)
             return
+        # :1353-1355: one trailing newline is dropped before the write or the
+        # large-file append.
+        if file_data.endswith(b"\n"):
+            file_data = file_data[:-1]
 
         large_buffer = session.large_file_uploads.get(filename)
         if large_buffer is not None:

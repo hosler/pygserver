@@ -90,8 +90,9 @@ def build_hurt_player(attacker_id: int, hurt_dx: int, hurt_dy: int,
     Format (GServer-v2 msgPLI_HURTPLAYER relay, PlayerClientPackets.cpp:811-829):
         [gshort attacker_id][gchar hurtdx][gchar hurtdy][gchar power][gint3 npc]
     `power` is the damage in half-hearts. attacker_id is the player dealing the
-    damage (0 = environment). hurtdx/hurtdy are signed (readGChar() on the
-    client), so left/up knockback must round-trip through write_gchar_signed.
+    damage (0 = environment). hurtdx/hurtdy go out as the reference's
+    `>> (char)hurtdx` (PlayerClientPackets.cpp:845): a client byte of 0x20 or
+    more round-trips, and a negative value is clamped to 223 like writeGChar.
     """
     builder = PacketBuilder().write_gchar(PLO.HURTPLAYER)
     builder.write_gshort(attacker_id)
@@ -131,6 +132,20 @@ def build_fire_spy(player_id: int, length_power: int) -> bytes:
     builder = PacketBuilder().write_gchar(PLO.FIRESPY)
     builder.write_gshort(player_id)
     builder.write_gchar(length_power)
+    builder.write_newline()
+    return builder.build()
+
+
+def build_relay(packet_id: int, payload: bytes,
+                player_id: Optional[int] = None) -> bytes:
+    """A client packet relayed byte for byte: `{id}[{GSHORT player}]` then
+    `<< (pPacket.text() + 1)`, the received payload after the packet id
+    (PlayerClientPackets.cpp:244, 255, 268, 286, 308, 329, 396). `<<` copies
+    a C string, so the relay ends at the first zero byte."""
+    builder = PacketBuilder().write_gchar(packet_id)
+    if player_id is not None:
+        builder.write_gshort(player_id)
+    builder.write_bytes(bytes(payload).split(b"\0", 1)[0])
     builder.write_newline()
     return builder.build()
 

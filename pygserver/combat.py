@@ -22,7 +22,8 @@ from .attachments import absolute_position
 from .ap_system import kill_penalty
 from .spar_rating import glicko_update
 from .tiletypes import WALL_TYPES, get_tile_type
-from .protocol.constants import PLO, PLPROP
+from .lookup import player_by_id
+from .protocol.constants import PLO, PLPROP, PLTYPE
 from reborn_protocol import PLSTATUS
 from .protocol.packets import (
     PacketBuilder,
@@ -46,6 +47,24 @@ if TYPE_CHECKING:
     from .level import Level
 
 logger = logging.getLogger(__name__)
+
+
+def hit_player_push(target, from_x: float, from_y: float) -> Tuple[int, int]:
+    """The knockback bytes of a server-made PLO_HURTPLAYER (Server::hitPlayer,
+    Server.cpp:1976-2011): the direction from (from_x, from_y) to the
+    player's event-box centre, top-left + (1.5, 2) tiles, normalised, pushed
+    four tiles, in pixels and centred on 64. writeGChar adds 32 and the client
+    subtracts 0x60 (decompiled client TClient.cpp:5305-5306), so 64 is no push.
+    Positions are in the frame absolute_position() uses."""
+    x, y = absolute_position(target)
+    dx, dy = x + 1.5 - float(from_x), y + 2.0 - float(from_y)
+    length = math.hypot(dx, dy)
+    if dx != 0:
+        dx /= length
+    if dy != 0:
+        dy /= length
+    # static_cast<uint8_t>(static_cast<int16_t>(d * 16) + 64)
+    return ((int(dx * 4 * 16) + 64) & 0xFF, (int(dy * 4 * 16) + 64) & 0xFF)
 
 
 class DamageType(IntEnum):
@@ -404,7 +423,8 @@ class CombatManager:
 
     async def handle_bomb_add(self, player: 'Player', x: float, y: float,
                                power: int, time_left: float = 3.0, *,
-                               timer_ticks: Optional[int] = None) -> Optional[Bomb]:
+                               timer_ticks: Optional[int] = None,
+                               relay: Optional[bytes] = None) -> Optional[Bomb]:
         """
         Handle a player placing a bomb.
 
@@ -415,6 +435,9 @@ class CombatManager:
             power: Bomb type and player-owner flag byte
             time_left: Fuse time in seconds for server callers
             timer_ticks: Original client byte, relayed unchanged when supplied
+            relay: the client's packet as the reference relays it (byte for
+                byte, PlayerClientPackets.cpp:244); built from the values
+                otherwise
 
         Returns:
             The created Bomb, or None if failed
@@ -458,7 +481,8 @@ class CombatManager:
             # (PlayerClientPackets.cpp:238 sendPacketToOneLevelPart at the
             # sender's position); `held.level_name` only owns the NPC effects.
             await self.server.broadcast_to_level(
-                player.level.name, build_bomb_add(player.id, x, y, power, timer_ticks),
+                player.level.name,
+                relay or build_bomb_add(player.id, x, y, power, timer_ticks),
                 exclude={player.id})
             return held
         if player.bombs <= 0:
@@ -494,7 +518,7 @@ class CombatManager:
         # it either way, a decision that is still open.
         if timer_ticks is None:
             timer_ticks = max(0, round(time_left / 0.05) - 1)
-        packet = build_bomb_add(player.id, x, y, power, timer_ticks)
+        packet = relay or build_bomb_add(player.id, x, y, power, timer_ticks)
         await self.server.broadcast_to_level(
             player.level.name, packet, exclude={player.id}
         )
@@ -502,7 +526,8 @@ class CombatManager:
         logger.debug(f"Player {player.id} placed bomb at ({x}, {y})")
         return bomb
 
-    async def handle_bomb_del(self, player: 'Player', x: float, y: float):
+    async def handle_bomb_del(self, player: 'Player', x: float, y: float,
+                              relay: Optional[bytes] = None):
         """
         Handle bomb deletion (picked up before explosion).
 
@@ -515,7 +540,8 @@ class CombatManager:
             return
 
         level_name = player.level.name
-        packet = build_bomb_del(x, y)
+        # A client's own delete is relayed byte for byte (:255).
+        packet = relay or build_bomb_del(x, y)
         await self.server.broadcast_to_level(
             level_name, packet, exclude={player.id}
         )
@@ -971,7 +997,8 @@ class CombatManager:
 
     async def handle_arrow_add(self, player: 'Player', x: float, y: float,
                                 flags: int, sprite: int = 0,
-                                power: int = 1) -> Optional[Arrow]:
+                                power: int = 1,
+                                relay: Optional[bytes] = None) -> Optional[Arrow]:
         """
         Handle a player firing an arrow.
 
@@ -990,7 +1017,8 @@ class CombatManager:
         if not player.level:
             return None
 
-        packet = build_arrow_add(player.id, x, y, flags, sprite, power)
+        # The client's packet byte for byte behind its id (:308).
+        packet = relay or build_arrow_add(player.id, x, y, flags, sprite, power)
         await self.server.broadcast_to_level(
             player.level.name, packet, exclude={player.id}
         )
@@ -1108,10 +1136,9 @@ class CombatManager:
                     arrow.player_id = player.id
                 return
             # Hit! Apply damage and remove arrow
-            knockback_x = dx * 2
-            knockback_y = dy * 2
+            hurt_dx, hurt_dy = hit_player_push(player, arrow.x, arrow.y)
             await self.apply_damage(
-                player, self.arrow_damage, knockback_x, knockback_y,
+                player, self.arrow_damage, hurt_dx, hurt_dy,
                 DamageType.ARROW, arrow.player_id
             )
 
@@ -1174,7 +1201,7 @@ class CombatManager:
         if target_id == attacker.id:
             return
 
-        target = self.server.get_player(target_id)
+        target = player_by_id(self.server, target_id, PLTYPE.ANYCLIENT)  # PlayerClientPackets.cpp:836
         if not target or not target.level:
             return
 
@@ -1199,7 +1226,7 @@ class CombatManager:
         )
 
     async def apply_damage(self, player: 'Player', damage: int,
-                           knockback_x: float, knockback_y: float,
+                           hurt_dx: int, hurt_dy: int,
                            damage_type: DamageType = DamageType.OTHER,
                            attacker_id: Optional[int] = None):
         """
@@ -1208,8 +1235,10 @@ class CombatManager:
         Args:
             player: Player taking damage
             damage: Damage in half-hearts
-            knockback_x: X knockback force
-            knockback_y: Y knockback force
+            hurt_dx, hurt_dy: the PLO_HURTPLAYER knockback values as the
+                reference writes them with `>> (char)`: a client's own
+                readGChar values relayed (PlayerClientPackets.cpp:845), or
+                hit_player_push() for a server-made hit (64 = no push)
             damage_type: Type of damage source
             attacker_id: ID of attacking player (if any)
         """
@@ -1239,8 +1268,8 @@ class CombatManager:
         # directly - there's no level broadcast). PLO_HURTPLAYER carries no
         # victim id, so broadcasting it made every bystander's client think
         # *they* were the one hurt.
-        packet = build_hurt_player(attacker_id or 0, int(knockback_x),
-                                   int(knockback_y), damage)
+        packet = build_hurt_player(attacker_id or 0, int(hurt_dx),
+                                   int(hurt_dy), damage)
         await player.send_raw(packet)
 
         # Tell the victim their new heart total. PLO_HURTPLAYER only carries
@@ -1403,7 +1432,8 @@ class CombatManager:
         self.set_invincible(player.id, 3.0)
         logger.info(f"Player {player.id} respawned")
 
-    async def handle_fire_spy(self, player: 'Player', length_power: int):
+    async def handle_fire_spy(self, player: 'Player', length_power: int,
+                              relay: Optional[bytes] = None):
         """Relay the packed wand effect from the player's current position.
 
         PlayerClientPackets.cpp:314-327. The reference builds its relay from
@@ -1425,7 +1455,7 @@ class CombatManager:
             return
         recent.append(now)
         await self.server.broadcast_to_level(
-            player.level.name, build_fire_spy(player.id, length_power),
+            player.level.name, relay or build_fire_spy(player.id, length_power),
             exclude={player.id})
         # Level::addSpyFire (PlayerClientPackets.cpp:322-326): packed byte is
         # length << 3 | power.
@@ -1568,9 +1598,10 @@ class CombatManager:
                 continue
             if (abs(thrown.x - (absolute_position(player)[0] + 0.5)) < 2.0 and
                     abs(thrown.y - (absolute_position(player)[1] + 1.0)) < 2.0):
+                hurt_dx, hurt_dy = hit_player_push(player, thrown.x, thrown.y)
                 await self.apply_damage(
                     player, 1 if player.hearts <= 1.0 else 2,
-                    dx, dy, DamageType.OTHER, thrown.player.id
+                    hurt_dx, hurt_dy, DamageType.OTHER, thrown.player.id
                 )
                 return True
         return thrown.ticks_left <= 0
@@ -1641,7 +1672,7 @@ class CombatManager:
             angle, zangle, power = (reader.read_unsigned_gchar() for _ in range(3))
             # Gravity: PropertyPixelCoordinate, 256 units per tile.
             gravity_units = reader.read_pixel_coordinate()
-            gani_length = reader.read_gshort() & 0xFFFF
+            gani_length = reader.read_unsigned_gshort()
             gani = reader.read_bytes(gani_length)
             reader.read_byte()  # shootParams length; the reference ignores it
             params = reader.remaining()
@@ -1649,15 +1680,10 @@ class CombatManager:
             x, y, z = map_x * 1024 + lx, map_y * 1024 + ly, lz
         else:
             source = reader.read_gint3()
-
-            def read_gchar_char():
-                # CString::readGChar (gs2lib CString.cpp:1824-1829): byte - 32
-                # truncated to a signed char, so 0..31 -> -32..-1 and
-                # 128..159 -> +96..+127.
-                return (reader.read_byte() - 32 + 128) % 256 - 128
-
-            x, y = read_gchar_char() * 8, read_gchar_char() * 8
-            z = (read_gchar_char() - 50) * 16
+            # readGChar: signed, so 0..31 -> -32..-1 and 128..159 -> 96..127.
+            x = reader.read_gchar_signed() * 8
+            y = reader.read_gchar_signed() * 8
+            z = (reader.read_gchar_signed() - 50) * 16
             x += cell_x * 1024
             y += cell_y * 1024
             map_x, map_y = cell_x, cell_y
@@ -1667,13 +1693,6 @@ class CombatManager:
             gani = reader.read_bytes(reader.read_unsigned_gchar())
             reader.read_byte()  # shootParams length; the reference ignores it
             params = reader.remaining()
-
-        def gchar(builder, value):
-            # CString::writeGChar (gs2lib CString.cpp:1723-1728): the value is
-            # taken as an unsigned char, clamped to 223, then +32 (so -1 sends
-            # 0xFF, not the wrapped 0x1F of the shared write_gchar).
-            builder.write_byte(min(value & 0xFF, 223) + 32)
-            return builder
 
         def c_div(value, divisor):
             return int(value / divisor)  # C++ integer division truncates
@@ -1690,22 +1709,22 @@ class CombatManager:
                 builder.write_pixel_coordinate(local_x)
                 builder.write_pixel_coordinate(local_y)
                 builder.write_pixel_coordinate(z)
-                gchar(builder, map_x)
-                gchar(builder, map_y)
+                builder.write_gchar(map_x)
+                builder.write_gchar(map_y)
             else:
                 builder.write_gint3(source)
-                gchar(builder, c_div(local_x, 8))
-                gchar(builder, c_div(local_y, 8))
-                gchar(builder, c_div(z, 16) + 50)
-            gchar(builder, angle)
-            gchar(builder, zangle)
-            gchar(builder, power)
+                builder.write_gchar(c_div(local_x, 8))
+                builder.write_gchar(c_div(local_y, 8))
+                builder.write_gchar(c_div(z, 16) + 50)
+            builder.write_gchar(angle)
+            builder.write_gchar(zangle)
+            builder.write_gchar(power)
             if use_modern:
                 builder.write_pixel_coordinate(gravity_units)
             # Both layouts carry a one-byte gani length (Player.cpp:246, :273).
-            gchar(builder, len(gani))
+            builder.write_gchar(len(gani))
             builder.write_bytes(gani)
-            gchar(builder, len(params))
+            builder.write_gchar(len(params))
             builder.write_bytes(params)
             packets[use_modern] = builder.write_newline().build()
         # sendPacketToNearby, sender excluded, once per layout filtered by

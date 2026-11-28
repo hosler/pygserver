@@ -180,7 +180,47 @@ def _c_updateboard(self, a, npc, player, ctx):
 def _c_updateboard2(self, a, npc, player, ctx):
     _updateboard(self, a, ctx, permanent=True)
 
+def _c_copylevel(self, a, npc, player, ctx):
+    """copylevel oldfile,newfile (fn_copylevel, GS1Commands.cpp:1062-1074 on
+    origin/beta4): any server-side script may call it. Exactly two arguments
+    or nothing happens (the reference throws). The names are confined by
+    World.copy_level_file; a cached level read from the overwritten file is
+    reloaded and sent again to its players."""
+    world = getattr(self.server, "world", None) if self.server is not None else None
+    if len(a) != 2 or world is None or not hasattr(world, "copy_level_file"):
+        return
+    written = world.copy_level_file(to_str(a[0]), to_str(a[1]))
+    if written is not None:
+        _schedule(world.reload_level_file_users(written))
+
+
+async def _move_to_safety(world, players, avoid):
+    for player in players:
+        try:
+            await world.warp_to_safe_place(player, avoid=avoid)
+        except Exception:
+            logger.exception("deletelevel: could not move player %s",
+                             getattr(player, "id", "?"))
+
+
+def _c_deletelevel(self, a, npc, player, ctx):
+    """deletelevel filename (fn_deletelevel, GS1Commands.cpp:1107-1123 on
+    origin/beta4): any server-side script may call it. Exactly one argument
+    or nothing happens. The level file is removed (World.delete_level_file,
+    which confines the name) and the players that were on the level are
+    warped to the safe place (Server::warpPlayerToSafePlace)."""
+    world = getattr(self.server, "world", None) if self.server is not None else None
+    if len(a) != 1 or world is None or not hasattr(world, "delete_level_file"):
+        return
+    name = to_str(a[0])
+    occupants = world.delete_level_file(name)
+    if occupants:
+        _schedule(_move_to_safety(world, occupants, name))
+
+
 _COMMANDS = {
+    'copylevel': _c_copylevel,
+    'deletelevel': _c_deletelevel,
     'lay': _c_lay,
     'lay2': _c_lay2,
     'take': _c_take,

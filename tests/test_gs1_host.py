@@ -404,13 +404,26 @@ def test_color_read_index_zero_is_acting_player():
 
 
 def test_color_read_out_of_enum_value_is_empty():
-    # getClassicColorName returns "" for values outside the classic enum.
-    # (bare #C0 inside setcharprop reads the NPC's own slot, so poison that.)
+    # getColorNameFromId (Character.h:717-725, 37fff839): 20+ are the HTML
+    # colours, past those "". (Bare #C0 inside setcharprop reads the NPC's
+    # own slot, so poison that.)
     npc = make_npc("if (playertouchsme) { setcharprop #c,X#C0Y; }")
-    npc.colors[0] = 25           # 20+ = HTML colours, no classic name
+    npc.colors[0] = 25           # HTML colour 5: beige
     p = FakePlayer()
     run_npc_event(npc, "playertouchsme", None, p)
+    assert npc.message == "XbeigeY"
+    npc.colors[0] = 170          # past the 150 HTML colours
+    run_npc_event(npc, "playertouchsme", None, p)
     assert npc.message == "XY"
+
+
+def test_color_write_takes_html_names_case_insensitively():
+    # getColorIdFromName (Character.h:727-735): classic first, then HTML + 20.
+    npc = make_npc("if (playertouchsme) { setcharprop #C0,AliceBlue;"
+                   " setcharprop #C1,GREEN; setcharprop #C2,nosuch; }")
+    p = FakePlayer()
+    run_npc_event(npc, "playertouchsme", None, p)
+    assert npc.colors[:3] == [20, 7, 0]
 
 
 # -- hurt (argument is HALF-hearts: GS1Commands.cpp fn_hurt) -----------------
@@ -655,7 +668,8 @@ def test_triggeraction_dispatches_to_server():
     calls = []
 
     class Server:
-        async def handle_trigger_action(self, player, x, y, action):
+        async def handle_trigger_action(self, player, x, y, action, from_script=False):
+            assert from_script is True
             calls.append((player, x, y, action))
 
     async def main():

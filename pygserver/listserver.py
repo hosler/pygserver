@@ -15,9 +15,12 @@ import socket as sock
 from typing import Optional, TYPE_CHECKING
 from reborn_protocol import (
     SVI, SVO, PLO, PLPROP, PLTYPE,
-    PacketBuilder, PacketReader, Gen1Codec, Gen2Codec,
+    Gen1Codec, Gen2Codec,
     CompressionType
 )
+# The server's codec, so `>> (char)text.length()` and readGUShort behave as
+# in ServerList.cpp (wrap, then clamp at 223; unsigned reads).
+from .protocol.packet_codec import PacketBuilder, PacketReader
 from reborn_protocol.props import PLAYER_PROPS, encode_value
 
 
@@ -292,8 +295,9 @@ class ServerListClient:
         # Send version config (allowed versions) - must match C++ server format
         packet = PacketBuilder()
         packet.write_gchar(SVO.SENDTEXT)
-        # Send comprehensive version list like C++ server
-        versions = "GNW22122,GNW01940,GNW01113,GNW03014,GNW14015,GNW28015,G3D16053,G3D22067,G3D14097,G3D3007A,G3D2505C,G3D0311C,G3D0511C"
+        # Every entry is a client version string from the reference version
+        # table (gs2lib src/IUtil.cpp:59-132 at the pinned 9bc1a0fc).
+        versions = "GNW22122,GNW01113,GNW03014,GNW14015,GNW28015,G3D16053,G3D22067,G3D14097,G3D3007A,G3D2505C,G3D0311C,G3D0511C"
         packet.write_string(f"Listserver,settings,allowedversions,{versions}")
         await self._send_packet(packet.build())
 
@@ -474,7 +478,7 @@ class ServerListClient:
     async def _handle_verify_account(self, reader: PacketReader):
         """Handle account verification response."""
         account = reader.read_gstring()
-        player_id = reader.read_gshort()
+        player_id = reader.read_unsigned_gshort()
         player_type = reader.read_gchar()
         message = reader.remaining().decode('latin1', errors='ignore')
 
@@ -529,7 +533,7 @@ class ServerListClient:
         PLO_SERVERWARP - we don't parse serverpacket ourselves, same as
         GServer-v2.
         """
-        player_id = reader.read_gshort()
+        player_id = reader.read_unsigned_gshort()
         serverpacket = reader.remaining()
 
         # Game clients only; RC/NC never get it (ServerList.cpp:966-975).

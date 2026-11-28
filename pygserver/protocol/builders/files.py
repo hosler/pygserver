@@ -86,15 +86,20 @@ def build_gani_script(gani_name: str, bytecode: bytes) -> bytes:
     return builder.build()
 
 
-def build_load_gani(gani_name: str, setbackto: str = "") -> bytes:
-    """Build PLO_LOADGANI: [gchar name_len][gani name]["SETBACKTO <ani>"]
-    (PlayerClientPackets.cpp msgPLI_UPDATEGANI)."""
+def build_load_gani(gani_name: str, setbackto: Optional[str] = "") -> bytes:
+    """Build PLO_LOADGANI: [gchar name_len][gani name], then for a gani the
+    server knows `string::toCSV("SETBACKTO <x>", "\\n", true)`, a force-quoted
+    field with quotes and backslashes doubled (PlayerClientPackets.cpp:1540,
+    1548, 1561). `setbackto=None` is the bare form."""
     builder = PacketBuilder().write_gchar(PLO.LOADGANI)
     builder.write_gstring(gani_name)
-    builder.write_string(f'"SETBACKTO {setbackto}"')
+    if setbackto is not None:
+        fields = f"SETBACKTO {setbackto}".split("\n")
+        builder.write_string(",".join(
+            '"' + field.replace('\\', '\\\\').replace('"', '""') + '"'
+            for field in fields))
     builder.write_newline()
     return builder.build()
-
 
 
 # =============================================================================
