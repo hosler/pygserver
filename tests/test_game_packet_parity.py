@@ -162,19 +162,25 @@ def test_adjacent_level_sends_layers_after_the_board(world):
 # -- PLI_SHOOT / PLI_SHOOT2 -------------------------------------------------
 
 def shoot2_payload():
-    return (PacketBuilder().write_gshort(800).write_gshort(400).write_gshort(32)
-            .write_byte(32).write_byte(32)
-            .write_gchar(10).write_gchar(20).write_gchar(30).write_gchar(2)
+    # PlayerClientPackets.cpp:1389-1427 (origin/beta4): x, y, z and gravity are
+    # PropertyPixelCoordinate (sign in bit 0), the gani length is a GSHORT.
+    return (PacketBuilder().write_pixel_coordinate(800).write_pixel_coordinate(400)
+            .write_pixel_coordinate(32)
+            .write_gchar(0).write_gchar(0)
+            .write_gchar(10).write_gchar(20).write_gchar(30)
+            .write_pixel_coordinate(512)
             .write_gshort(5).write_bytes(b"arrow").write_gchar(3)
             .write_bytes(b"1,2").build())
 
 
 def relayed_v2():
     return (PacketBuilder().write_gchar(PLO.SHOOT2).write_gshort(1)
-            .write_gshort(800).write_gshort(400).write_gshort(32)
-            .write_byte(32).write_byte(32)
-            .write_gchar(10).write_gchar(20).write_gchar(30).write_gchar(2)
-            .write_gshort(5).write_bytes(b"arrow").write_gchar(3)
+            .write_pixel_coordinate(800).write_pixel_coordinate(400)
+            .write_pixel_coordinate(32)
+            .write_gchar(0).write_gchar(0)
+            .write_gchar(10).write_gchar(20).write_gchar(30)
+            .write_pixel_coordinate(512)
+            .write_gchar(5).write_bytes(b"arrow").write_gchar(3)
             .write_bytes(b"1,2").write_newline().build())
 
 
@@ -214,13 +220,101 @@ def test_shoot_v1_input_is_normalised_for_both_audiences(world):
     # PlayerClientPackets.cpp:1329-1370: pixels are 8 * wire, z is 16 * (wire - 50)
     # and gravity comes from the server variable (default 2).
     expected_v2 = (PacketBuilder().write_gchar(PLO.SHOOT2).write_gshort(1)
-                   .write_gshort(800).write_gshort(400).write_gshort(32)
-                   .write_byte(32).write_byte(32)
-                   .write_gchar(10).write_gchar(20).write_gchar(30).write_gchar(2)
-                   .write_gshort(5).write_bytes(b"arrow").write_gchar(3)
+                   .write_pixel_coordinate(800).write_pixel_coordinate(400)
+                   .write_pixel_coordinate(32)
+                   .write_gchar(0).write_gchar(0)
+                   .write_gchar(10).write_gchar(20).write_gchar(30)
+                   .write_pixel_coordinate(512)
+                   .write_gchar(5).write_bytes(b"arrow").write_gchar(3)
                    .write_bytes(b"1,2").write_newline().build())
     assert sent(modern) == [expected_v2]
     assert sent(old) == [relayed_v1()]
+
+
+def test_shoot2_negative_pixels_and_zero_power_gravity(world):
+    """Pixel coordinates carry their sign in bit 0; x % 1024 keeps C++ sign
+    rules (Extents.h:611); PLI_SHOOT with power 0 relays gravity 0
+    (PlayerClientPackets.cpp:1358-1359)."""
+    modern = make_player(world.server, 2, world.level)
+    payload = (PacketBuilder().write_pixel_coordinate(-40).write_pixel_coordinate(16)
+               .write_pixel_coordinate(-16).write_gchar(0).write_gchar(0)
+               .write_gchar(1).write_gchar(2).write_gchar(3)
+               .write_pixel_coordinate(-256)
+               .write_gshort(1).write_bytes(b"a").write_gchar(0).build())
+    run(world.sender._dispatch_packet(48, payload))
+    expected = (PacketBuilder().write_gchar(PLO.SHOOT2).write_gshort(1)
+                .write_pixel_coordinate(-40).write_pixel_coordinate(16)
+                .write_pixel_coordinate(-16).write_gchar(0).write_gchar(0)
+                .write_gchar(1).write_gchar(2).write_gchar(3)
+                .write_pixel_coordinate(-256)
+                .write_gchar(1).write_bytes(b"a").write_gchar(0)
+                .write_newline().build())
+    assert sent(modern) == [expected]
+
+
+def test_shoot_one_byte_fields_clamp_like_write_gchar(world):
+    """gs2lib CString::writeGChar (CString.cpp:1723-1728) clamps the unsigned
+    value to 223 before +32: x = -8 px gives x/8 = -1 -> byte 0xFF, and a
+    230-byte gani gets length byte 223 + 32 = 0xFF."""
+    old = make_player(world.server, 3, world.level, classic=True)
+    modern = make_player(world.server, 2, world.level)
+    gani = b"g" * 230
+    payload = (PacketBuilder().write_pixel_coordinate(-8).write_pixel_coordinate(16)
+               .write_pixel_coordinate(0).write_gchar(0).write_gchar(0)
+               .write_gchar(1).write_gchar(2).write_gchar(3)
+               .write_pixel_coordinate(512)
+               .write_gshort(len(gani)).write_bytes(gani).write_gchar(0).build())
+    run(world.sender._dispatch_packet(48, payload))
+    legacy = sent(old)[0]
+    # PLO_SHOOT id + 2 id bytes + 3 source bytes, then x, y, z bytes.
+    assert legacy[6] == 0xFF
+    assert legacy[9 + 3] == 0xFF       # after x, y, z, angle, zangle, power
+    assert legacy[9 + 4:9 + 4 + 230] == gani
+    assert sent(modern)[0][-(230 + 3)] == 0xFF
+
+
+def _legacy_shoot(x_byte, y_byte, z_byte):
+    return (PacketBuilder().write_gint3(0).write_byte(x_byte).write_byte(y_byte)
+            .write_byte(z_byte).write_gchar(1).write_gchar(2).write_gchar(3)
+            .write_gchar(1).write_bytes(b"a").write_gchar(0).build())
+
+
+@pytest.mark.parametrize("raw,units", [(28, -4), (252, -36), (130, 98), (32, 0)])
+def test_legacy_shoot_reads_gchar_as_a_signed_char(world, raw, units):
+    """msgPLI_SHOOT (PlayerClientPackets.cpp:1350-1352): 8 * readGChar(), where
+    readGChar is `byte - 32` truncated to a signed char (gs2lib CString.cpp:1824)."""
+    old = make_player(world.server, 3, world.level, classic=True)
+    run(world.sender._dispatch_packet(40, _legacy_shoot(raw, 32 + 5, 32 + 50)))
+    # Relayed legacy x = (local px / 8) with local px = 8 * units, then
+    # writeGChar clamps the unsigned value (-4 -> 252 -> 223 -> 0xFF).
+    expected = min(units & 0xFF, 223) + 32
+    assert sent(old)[0][6] == expected
+
+
+def test_legacy_shoot_z_offset_and_negative_x_reach_both_layouts(world):
+    modern = make_player(world.server, 2, world.level)
+    old = make_player(world.server, 3, world.level, classic=True)
+    # x = -2 tiles = -32 px = -4 units = raw byte 28; z byte 32+52 -> z = 32 px.
+    run(world.sender._dispatch_packet(40, _legacy_shoot(28, 32 + 6, 32 + 52)))
+    expected_v2 = (PacketBuilder().write_gchar(PLO.SHOOT2).write_gshort(1)
+                   .write_pixel_coordinate(-32).write_pixel_coordinate(48)
+                   .write_pixel_coordinate(32).write_gchar(0).write_gchar(0)
+                   .write_gchar(1).write_gchar(2).write_gchar(3)
+                   .write_pixel_coordinate(512)
+                   .write_gchar(1).write_bytes(b"a").write_gchar(0)
+                   .write_newline().build())
+    assert sent(modern) == [expected_v2]
+    legacy = sent(old)[0]
+    assert legacy[6] == 0xFF and legacy[7] == 32 + 6 and legacy[8] == 32 + 52
+
+
+def test_pixel_coordinate_round_trip():
+    from pygserver.protocol.packet_codec import PacketBuilder as Builder, PacketReader as Reader
+    for value in (0, 1, -1, 800, -800, 14383, -14383):
+        data = Builder().write_pixel_coordinate(value).build()
+        assert Reader(data).read_pixel_coordinate() == value
+    assert Builder().write_pixel_coordinate(800).build() == Builder().write_gshort(1600).build()
+    assert Builder().write_pixel_coordinate(-3).build() == Builder().write_gshort(7).build()
 
 
 # -- PLI_FIRESPY ------------------------------------------------------------

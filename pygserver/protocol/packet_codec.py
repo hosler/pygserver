@@ -13,6 +13,18 @@ class PacketReader(SharedPacketReader):
         """Read a signed GCHAR without clamping."""
         return self.read_byte() - 32
 
+    def read_unsigned_gchar(self) -> int:
+        """readGUChar: (byte - 32) as an unsigned 8-bit value."""
+        return (self.read_byte() - 32) & 0xFF
+
+    def read_pixel_coordinate(self) -> int:
+        """PropertyPixelCoordinate::deserialize (PropertySerializers.cpp:418-426
+        on origin/beta4): a GSHORT whose low bit is the sign and whose upper
+        bits are the pixel magnitude."""
+        raw = self.read_gshort() & 0xFFFF
+        pixels = raw >> 1
+        return -pixels if raw & 1 else pixels
+
     def read_gshort(self) -> int:
         """Read a two-byte encoded integer."""
         # Divergence: codec.py:79 consumes a truncated buffer and clamps
@@ -98,6 +110,20 @@ class PacketBuilder(SharedPacketBuilder):
         # the low lane; this writer wraps the top lane and masks the low lane.
         self._data.append(((value >> 7) + 32) & 0xFF)
         self._data.append(((value & 0x7F) + 32) & 0xFF)
+        return self
+
+    def write_pixel_coordinate(self, pixels: int) -> "PacketBuilder":
+        """PropertyPixelCoordinate::serialize (PropertySerializers.cpp:410-416
+        on origin/beta4): sign in bit 0, magnitude above it, written with
+        gs2lib's clamped writeGShort."""
+        pixels = (pixels + 32768) % 65536 - 32768  # int16_t
+        raw = ((abs(pixels) << 1) & 0xFFFF) | (1 if pixels < 0 else 0)
+        # CString::writeGShort (gs2lib CString.cpp:1740): clamp to 28767 and
+        # let the low lane run past 127 once the top lane saturates at 223.
+        raw = min(raw, 28767)
+        high = min(raw >> 7, 223)
+        self._data.append(high + 32)
+        self._data.append(raw - (high << 7) + 32)
         return self
 
     def write_gint3(self, value: int) -> "PacketBuilder":

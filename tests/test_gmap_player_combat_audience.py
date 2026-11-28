@@ -65,10 +65,10 @@ def audience(players):
 def shoot2_bytes():
     builder = PacketBuilder()
     for value in (300, 400, 500):
-        builder.write_gshort(value)
+        builder.write_pixel_coordinate(value)
     builder.write_gchar(0).write_gchar(0)
     builder.write_gchar(10).write_gchar(20).write_gchar(30)
-    builder.write_gchar(8).write_gshort(4).write_bytes(b"ball")
+    builder.write_pixel_coordinate(512).write_gshort(4).write_bytes(b"ball")
     builder.write_gchar(0)
     return builder.build()
 

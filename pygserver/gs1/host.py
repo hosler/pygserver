@@ -293,6 +293,10 @@ class GS1Host(Host):
                 return params
             index = indices[0]
             return params[index] if 0 <= index < len(params) else ""
+        if name == "paramscount":
+            # GS1Variables.cpp:449-455 (origin/beta4): max(1, event.args.size())
+            # - 1. Event arg 0 is the action name, so this counts the params.
+            return float(len(getattr(ctx, "action_params", ())))
         reader = _BUILTINS.get(name)
         if reader is not None:
             return reader(self, name, indices, ctx, npc, player)

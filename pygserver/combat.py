@@ -1624,49 +1624,89 @@ class CombatManager:
         await self._relay_shoot(player, shoot_data, modern=True)
 
     async def _relay_shoot(self, player, data, *, modern):
-        # PlayerClientPackets.cpp:1329-1405; Player.cpp:239-274 serializes both.
+        # Input: PlayerClientPackets.cpp:1329-1370 (PLI_SHOOT) and, on
+        # origin/beta4 85cb534c, :1389-1427 (PLI_SHOOT2). Output: Player.cpp
+        # ShootPacketWrapper::constructShootV1/V2 (origin/beta4).
         from .handlers.versions import client_version
         if not player.level:
             return
+        info = self.server.world.get_gmap_for_level(player.level.name)
+        cell_x, cell_y = (info[1], info[2]) if info else (0, 0)
         reader = PacketReader(data)
+        source = 0
         if modern:
-            x, y, z = (reader.read_gshort() for _ in range(3))
-            x, y, z = ((value + 32768) % 65536 - 32768 for value in (x, y, z))
-            ox, oy = reader.read_gchar_signed(), reader.read_gchar_signed()
+            # x, y, z: PropertyPixelCoordinate, level-local pixels.
+            lx, ly, lz = (reader.read_pixel_coordinate() for _ in range(3))
+            map_x, map_y = reader.read_unsigned_gchar(), reader.read_unsigned_gchar()
+            angle, zangle, power = (reader.read_unsigned_gchar() for _ in range(3))
+            # Gravity: PropertyPixelCoordinate, 256 units per tile.
+            gravity_units = reader.read_pixel_coordinate()
+            gani_length = reader.read_gshort() & 0xFFFF
+            gani = reader.read_bytes(gani_length)
+            reader.read_byte()  # shootParams length; the reference ignores it
+            params = reader.remaining()
+            # toPixelPosition(origin of map cell, local): 1024 px per cell.
+            x, y, z = map_x * 1024 + lx, map_y * 1024 + ly, lz
         else:
-            reader.read_gint3()  # The incoming source is discarded.
-            x, y = reader.read_gchar_signed() * 8, reader.read_gchar_signed() * 8
-            z = (reader.read_gchar_signed() - 50) * 16
-            info = self.server.world.get_gmap_for_level(player.level.name)
-            if info:
-                x += info[1] * 1024
-                y += info[2] * 1024
-            ox = oy = 0
-        angle, zangle, power = (reader.read_gchar() for _ in range(3))
-        gravity = reader.read_gchar() if modern else 2
-        gani_length = reader.read_gshort() if modern else reader.read_gchar()
-        gani = reader.read_bytes(gani_length)
-        reader.read_gchar()  # The reference consumes all trailing params.
-        params = reader.remaining()
+            source = reader.read_gint3()
+
+            def read_gchar_char():
+                # CString::readGChar (gs2lib CString.cpp:1824-1829): byte - 32
+                # truncated to a signed char, so 0..31 -> -32..-1 and
+                # 128..159 -> +96..+127.
+                return (reader.read_byte() - 32 + 128) % 256 - 128
+
+            x, y = read_gchar_char() * 8, read_gchar_char() * 8
+            z = (read_gchar_char() - 50) * 16
+            x += cell_x * 1024
+            y += cell_y * 1024
+            map_x, map_y = cell_x, cell_y
+            angle, zangle, power = (reader.read_unsigned_gchar() for _ in range(3))
+            # Gravity is the server variable (default 2 tiles); 0 with no power.
+            gravity_units = 0 if power == 0 else 2 * 256
+            gani = reader.read_bytes(reader.read_unsigned_gchar())
+            reader.read_byte()  # shootParams length; the reference ignores it
+            params = reader.remaining()
+
+        def gchar(builder, value):
+            # CString::writeGChar (gs2lib CString.cpp:1723-1728): the value is
+            # taken as an unsigned char, clamped to 223, then +32 (so -1 sends
+            # 0xFF, not the wrapped 0x1F of the shared write_gchar).
+            builder.write_byte(min(value & 0xFF, 223) + 32)
+            return builder
+
+        def c_div(value, divisor):
+            return int(value / divisor)  # C++ integer division truncates
+
+        # toLocalPixelPosition: x and y modulo 1024 with C++ sign rules.
+        local_x = x - c_div(x, 1024) * 1024
+        local_y = y - c_div(y, 1024) * 1024
         packets = {}
         for use_modern in (False, True):
-            builder = (PacketBuilder().write_gchar(PLO.SHOOT2 if use_modern else PLO.SHOOT)
-                       .write_gshort(player.id))
+            builder = PacketBuilder()
+            builder.write_gchar(PLO.SHOOT2 if use_modern else PLO.SHOOT)
+            builder.write_gshort(player.id)
             if use_modern:
-                builder.write_gshort(x).write_gshort(y).write_gshort(z)
-                builder.write_byte(ox + 32).write_byte(oy + 32)
+                builder.write_pixel_coordinate(local_x)
+                builder.write_pixel_coordinate(local_y)
+                builder.write_pixel_coordinate(z)
+                gchar(builder, map_x)
+                gchar(builder, map_y)
             else:
-                builder.write_gint3(0)
-                for value in (x, y):
-                    remainder = value - int(value / 1024) * 1024
-                    builder.write_gchar(int(remainder / 8))
-                builder.write_gchar(int(z / 16) + 50)
-            builder.write_gchar(angle).write_gchar(zangle).write_gchar(power)
+                builder.write_gint3(source)
+                gchar(builder, c_div(local_x, 8))
+                gchar(builder, c_div(local_y, 8))
+                gchar(builder, c_div(z, 16) + 50)
+            gchar(builder, angle)
+            gchar(builder, zangle)
+            gchar(builder, power)
             if use_modern:
-                builder.write_gchar(gravity).write_gshort(len(gani))
-            else:
-                builder.write_gchar(len(gani))
-            builder.write_bytes(gani).write_gchar(len(params)).write_bytes(params)
+                builder.write_pixel_coordinate(gravity_units)
+            # Both layouts carry a one-byte gani length (Player.cpp:246, :273).
+            gchar(builder, len(gani))
+            builder.write_bytes(gani)
+            gchar(builder, len(params))
+            builder.write_bytes(params)
             packets[use_modern] = builder.write_newline().build()
         # sendPacketToNearby, sender excluded, once per layout filtered by
         # version (PlayerClientPackets.cpp:1368-1369, :1401-1402): the 3x3 on a

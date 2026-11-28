@@ -15,7 +15,7 @@ from pathlib import Path
 
 from reborn_protocol.coords import LEVEL_SIZE, in_level_bounds, level_index
 
-from . import level_cache, tiletypes
+from . import level_binary, level_cache, tiletypes
 from .board_changes import BoardChange, BoardChangeList
 
 if TYPE_CHECKING:
@@ -158,7 +158,7 @@ class Level:
             with open(file_path, 'rb') as f:
                 data = f.read()
 
-            level._parse_nw_file(data)
+            level._parse_level_data(data)
             level.mod_time = file_mod_time(file_path)
             logger.debug(f"Loaded level {name} from {file_path}")
 
@@ -326,6 +326,27 @@ class Level:
             raise
         self.file_path = str(target)
         return target
+
+    def _parse_level_data(self, data: bytes):
+        """Dispatch on the 8-byte magic, never the file suffix
+        (LevelLoader.cpp:273-278): GLEVNW01 is the text format, GR-* and Z3-*
+        the binary ones. Any other magic loads as a blank level, as the
+        reference does (the file is accepted, no section is read). Data
+        shorter than the magic raises LevelLoadError (:264-265)."""
+        if len(data) < 8:
+            raise LevelLoadError(
+                f"level data is {len(data)} bytes; needs the 8-byte version header")
+        magic = data[:8]
+        if magic == b"GLEVNW01":
+            self._parse_nw_file(data)
+        elif level_binary.is_binary_magic(magic):
+            self._tiles = bytearray(self.BOARD_SIZE)
+            self.board_layers.clear()
+            level_binary.parse_binary_level(self, data)
+            self._base_tiles = bytearray(self._tiles)
+            self._board_changes.clear()
+        else:
+            logger.warning(f"Level {self.name}: unknown version header {magic!r}; loaded blank")
 
     def _parse_nw_file(self, data: bytes):
         """

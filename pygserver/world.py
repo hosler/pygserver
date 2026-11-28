@@ -265,7 +265,7 @@ class World:
         data = Path(level.file_path).read_bytes()
         replacement = Level(level.name)
         replacement.file_path = level.file_path
-        replacement._parse_nw_file(data)
+        replacement._parse_level_data(data)
 
         if self.server.npc_manager:
             for npc in list(level.get_npcs()):
@@ -282,6 +282,7 @@ class World:
         level.mod_time = file_mod_time(level.file_path)
         level._tiles = replacement._tiles
         level._base_tiles = replacement._base_tiles
+        level.board_layers = replacement.board_layers
         level.clear_board_changes()           # Level.cpp:656
         level.clear_script_tiles()            # Level.cpp:657-658
         level._links = replacement._links

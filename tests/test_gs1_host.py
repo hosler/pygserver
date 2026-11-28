@@ -171,6 +171,39 @@ def test_bare_save_aliases_this_save_in_same_event():
     assert npc.gs1_scopes["this"]["second"] == 2.0
 
 
+def test_paramscount_counts_the_action_params():
+    # GS1Variables.cpp:449-455 (origin/beta4): max(1, event.args.size()) - 1,
+    # where event arg 0 is the action name.
+    npc = make_npc(
+        "if (actionping) { this.n=paramscount; }")
+
+    run_npc_event(npc, "actionping", None, None, params=["a", "b", "c"])
+    assert npc.gs1_scopes["this"]["n"] == 3.0
+
+    run_npc_event(npc, "actionping", None, None)
+    assert npc.gs1_scopes["this"]["n"] == 0.0
+
+
+def test_copystrings_copies_prefixed_variables_and_hidesword_is_ignored():
+    # fn_copystrings (GS1Commands.cpp:1076-1103): bare names are client
+    # storage; this./level. drop the scope word.
+    player = FakePlayer()
+    npc = make_npc(
+        "if (created) { hidesword; flagone=1; flagtwo=2; other=3;"
+        " this.src_a=7; this.src_b=9;"
+        " copystrings flag,copy_; copystrings this.src_,this.dst_; }")
+
+    run_npc_event(npc, "created", None, player)
+
+    assert player.flags["copy_one"] == 1.0
+    assert player.flags["copy_two"] == 2.0
+    assert "copy_other" not in player.flags
+    assert player.flags["flagone"] == 1.0
+    this = npc.gs1_scopes["this"]
+    assert this["dst_a"] == 7.0 and this["dst_b"] == 9.0
+    assert this["src_a"] == 7.0
+
+
 def test_playerscount_is_current_level_population():
     level = FakeLevel()
     level._player_ids.update({1, 2})
