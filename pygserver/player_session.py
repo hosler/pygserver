@@ -15,6 +15,12 @@ from typing import Optional, Union
 from reborn_protocol.codec import Gen2Codec
 
 from .protocol.codec import ServerCodec, PacketBuffer
+from .protocol.session_codecs import (
+    ServerGen2Codec,
+    ServerGen3Codec,
+    ServerGen4Codec,
+    inflate_bundle,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +34,8 @@ class PlayerSession:
         self.writer = writer
         self.connected = True
         self.last_data_time = time.time()
-        self.codec: Optional[Union[ServerCodec, Gen2Codec]] = None
+        self.codec: Optional[Union[ServerCodec, Gen2Codec, ServerGen2Codec,
+                                   ServerGen4Codec]] = None
         self.buffer = PacketBuffer()
 
     async def read(self, limit: int = 65536, timeout: Optional[float] = None) -> bytes:
@@ -37,15 +44,45 @@ class PlayerSession:
             return await self.reader.read(limit)
         return await asyncio.wait_for(self.reader.read(limit), timeout=timeout)
 
-    def start_codec(self, key: int = 0, generation: int = 5):
-        """Create the codec selected by the connection's login generation."""
-        if generation == 2:
+    def start_codec(self, key: int = 0, generation: int = 5,
+                    game_client: bool = False):
+        """Create the codec selected by the connection's login generation.
+
+        RC and NC sessions (generation 2, `game_client` False) keep the
+        list-server style Gen2Codec they always had. A game client's GEN_2,
+        GEN_3 and GEN_4 sessions (PlayerClient.cpp:300-339) get the
+        server-direction codecs in protocol/session_codecs.py."""
+        if generation == 2 and game_client:
+            self.codec = ServerGen2Codec()
+        elif generation == 2:
             self.codec = Gen2Codec()
+        elif generation == 3 and game_client:
+            self.codec = ServerGen3Codec(key)
+        elif generation == 4 and game_client:
+            self.codec = ServerGen4Codec(key)
         elif generation == 5:
             self.codec = ServerCodec(key)
         else:
             raise ValueError(f"Unsupported encryption generation: {generation}")
         return self.codec
+
+    def decrypt_packet(self, packet: bytes) -> bytes:
+        """The per-packet half of the GEN_3 cipher, applied to each packet
+        after the bundle is split (IPacketHandler.h:337-339); identity for
+        every other codec."""
+        if isinstance(self.codec, ServerGen3Codec):
+            return self.codec.decrypt_packet(packet)
+        return packet
+
+    def decode_login_frame(self, data: bytes) -> Optional[bytes]:
+        """The login frame: zlib, or raw DEFLATE after a bad Adler-32
+        (IPacketHandler.h:248, gs2lib CString.cpp:946-956), within the 64 KiB
+        buffer. Marks the codec's plain first packet as consumed, as its own
+        first decode would (reborn_protocol ServerCodec has no public setter)."""
+        out = inflate_bundle(data) if data else None
+        if out is not None and hasattr(self.codec, "_first_decode"):
+            self.codec._first_decode = False
+        return out
 
     def decode_packet(self, data: bytes) -> Optional[bytes]:
         """Decode one framed payload with the selected session codec."""

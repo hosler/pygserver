@@ -74,7 +74,9 @@ def framed_login(client_type, include_key):
 
 @pytest.mark.parametrize(
     ("client_type", "has_key", "generation"),
-    [(0, True, 5), (1, False, 2), (3, False, 2),
+    # Type 0 with a key byte puts an unknown token right after the type, so
+    # the reference takes the key layout and GEN_3 (PlayerClient.cpp:320-331).
+    [(0, True, 3), (1, False, 2), (3, False, 2), (4, True, 4),
      (5, True, 5), (6, True, 5)],
 )
 def test_login_packet_key_layout_follows_client_type(
@@ -91,7 +93,8 @@ def test_login_packet_key_layout_follows_client_type(
 
 @pytest.mark.parametrize(
     ("client_type", "expected"),
-    [(5, PLTYPE.CLIENT3), (1, PLTYPE.RC), (3, PLTYPE.NC), (6, PLTYPE.RC2)])
+    [(0, PLTYPE.CLIENT), (4, PLTYPE.CLIENT2), (5, PLTYPE.CLIENT3),
+     (1, PLTYPE.RC), (3, PLTYPE.NC), (6, PLTYPE.RC2)])
 def test_supported_login_type_bytes_are_accepted(client_type, expected):
     server = make_server(staff=("admin",))
     player = make_login_player(server, 3, "admin", client_type)
@@ -100,7 +103,7 @@ def test_supported_login_type_bytes_are_accepted(client_type, expected):
     assert player.connection_type == expected
 
 
-@pytest.mark.parametrize("client_type", [0, 2, 4, 7, 8, 9, 12, 100])
+@pytest.mark.parametrize("client_type", [2, 7, 8, 9, 12, 100])
 def test_unsupported_login_type_bytes_are_dropped(client_type):
     server = make_server(staff=("admin",))
     player = make_login_player(server, 3, "admin", client_type)

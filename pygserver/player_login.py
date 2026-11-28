@@ -26,7 +26,15 @@ from typing import TYPE_CHECKING
 from reborn_protocol.constants import PLTYPE
 
 from .protocol.constants import PLPROP
-from .handlers.versions import client_version, version_for_token
+from .allowed_versions import allowed_versions_for
+from .handlers.versions import (
+    CLVER_4_0211,
+    CLVER_5_12,
+    UNKNOWN_CLIENT_VERSION,
+    client_version,
+    version_for_token,
+    version_id,
+)
 from .spar_rating import decay_deviation
 from .protocol.builders.world import map_option_text
 from .protocol.packets import (
@@ -51,13 +59,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Protocol strings we have been tested against; anything else is logged and
-# still allowed through (a client build we don't know about usually still
-# speaks a version we handle).
-KNOWN_PROTOCOLS = ('G3D0311C', 'G3D0511C', 'GNW03014')
+# Seconds a new connection has to deliver its whole login frame.
+LOGIN_READ_TIMEOUT = 30.0
 
-# Login type byte -> connection type, for the types this server serves.
+# Login type byte -> connection type (PlayerLogin.cpp:79-102, gs2lib
+# IEnums.h:345-355), for the types this server serves. Not served: 2 (NPC
+# server), 8 (WEB, a GEN_1 session) and every other byte.
 ACCEPTED_LOGIN_TYPES = {
+    0: PLTYPE.CLIENT,
+    4: PLTYPE.CLIENT2,
     5: PLTYPE.CLIENT3,
     1: PLTYPE.RC,
     3: PLTYPE.NC,
@@ -71,49 +81,67 @@ class LoginService:
     def __init__(self, player: 'Player'):
         self.player = player
 
+    async def _read_login_frame(self):
+        """The first frame's payload, [u16 BE len][payload], however the
+        bytes arrive (IPacketHandler.h:225-231 waits for the whole bundle).
+        Whatever follows it in the same reads goes to the packet buffer, as
+        PlayerLogin hands its leftover buffer to the new player
+        (PlayerLogin.cpp:108). Bounded by the 16-bit length and one overall
+        LOGIN_READ_TIMEOUT; None when the peer closes first. Raises
+        asyncio.TimeoutError when the frame is not complete in time."""
+        player = self.player
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + LOGIN_READ_TIMEOUT
+        data = b''
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            chunk = await player.session.read(timeout=remaining)
+            if not chunk:
+                return None
+            data += chunk
+            if len(data) >= 2:
+                length = struct.unpack('>H', data[:2])[0]
+                if len(data) >= 2 + length:
+                    rest = data[2 + length:]
+                    if rest:
+                        player._buffer.add_data(rest)
+                    return data[2:2 + length]
+
     async def handle_login(self) -> bool:
         """Read and process the initial login packet. Returns False to drop."""
         player = self.player
         server = player.server
         try:
-            # Read login packet (plain zlib compressed)
-            data = await player.session.read(timeout=30.0)
-            if not data or len(data) < 2:
+            packet_data = await self._read_login_frame()
+            if not packet_data:
                 return False
 
-            # Extract length and packet
-            length = struct.unpack('>H', data[:2])[0]
-            packet_data = data[2:2 + length]
-
-            # Create codec with no encryption key yet
+            # The login frame is plain zlib for every login type: PlayerLogin
+            # keeps its default codec while it reads it (IPacketHandler.h:
+            # 225-252, parseLoginPacket :380-385).
             codec = player.session.start_codec(0)
-            decrypted = player.session.decode_packet(packet_data)
+            # zuncompress2I retries as raw DEFLATE on a bad Adler-32 at login
+            # (IPacketHandler.h:248, gs2lib CString.cpp:946-956), 64 KiB cap.
+            decrypted = player.session.decode_login_frame(packet_data)
             if not decrypted:
                 logger.warning(f"Failed to decode login from {player.id}")
                 return False
+            # parseLoginPacket reads one line (IPacketHandler.h:385).
+            decrypted = decrypted.split(b'\n', 1)[0]
 
             # Parse login
             login = parse_login_packet(decrypted)
             logger.info(f"Login from {login.get('username', '?')}, protocol={login.get('protocol', '?')}")
 
             protocol = login.get('protocol', '')
-            if protocol not in KNOWN_PROTOCOLS:
-                logger.warning(f"Unsupported protocol: {protocol}")
 
-            # Select both directions for the lifetime of this connection.
-            generation = login.get('encryption_generation', 5)
-            if generation == 2:
-                codec = player.session.start_codec(generation=2)
-            else:
-                codec.set_key(login.get('encryption_key', 0))
-
-            # PlayerLogin.cpp:58-85 maps `1 << byte` onto the client, RC, NC
+            # PlayerLogin.cpp:79-102 maps `1 << byte` onto the client, RC, NC
             # and NPC-server classes and drops anything else without a reply.
-            # Bytes 0, 4 and 8 (CLIENT, CLIENT2, WEB) are older cipher
-            # generations (PlayerClient.cpp:301-316) that this 6.037-only
-            # server cannot honour, and it has no NPC-server login (byte 2).
-            # Checked before the account name is taken, so a dropped
-            # connection carries no identity at all.
+            # pygserver has no NPC-server or WEB login. Checked before the
+            # codec is chosen and before the account name is taken, so a
+            # dropped connection carries no identity at all.
             raw_client_type = login.get('client_type', -1)
             if raw_client_type not in ACCEPTED_LOGIN_TYPES:
                 logger.warning(
@@ -121,14 +149,49 @@ class LoginService:
                     f"{raw_client_type!r}")
                 return False
             player.connection_type = ACCEPTED_LOGIN_TYPES[raw_client_type]
-            # Record the game client's version from its login token
-            # (getVersionID, gs2lib IUtil.cpp:271); an unknown token or an
-            # RC/NC login (own token tables, getRCVersionID) leaves it unset
-            # and client_version() falls back on the transport codec.
-            if player.connection_type & PLTYPE.ANYCLIENT:
+            game_client = bool(player.connection_type & PLTYPE.ANYCLIENT)
+
+            # Select both directions for the lifetime of this connection
+            # (PlayerClient.cpp:300-339). The server picks the generation
+            # from the type byte, and for CLIENT from whether the token after
+            # it is one it knows (parse_login_packet); the client never names
+            # it directly.
+            generation = login.get('encryption_generation', 5)
+            key = login.get('encryption_key', 0)
+            if generation == 5:
+                codec.set_key(key)
+            else:
+                codec = player.session.start_codec(
+                    key, generation=generation, game_client=game_client)
+
+            if game_client:
+                # getVersionID (gs2lib IUtil.cpp:290) for the token. An
+                # unknown one stays CLVER_UNKNOWN (0), below every version
+                # gate, as on the reference.
+                player.client_version_id = version_id(protocol)
                 known = version_for_token(protocol)
-                if known is not None:
-                    player.client_version = known
+                player.client_version = (
+                    known if known is not None else UNKNOWN_CLIENT_VERSION)
+                if known is None:
+                    logger.warning(f"Unknown client version token {protocol!r}")
+                # PlayerClient.cpp:348-350: GEN_5 clients 4.0211 through
+                # 5.12 leave the 1-3 byte tail of a compressed body
+                # unciphered, so the receive cipher must leave it too.
+                # Receive only: the send cipher keeps the default.
+                if (generation == 5
+                        and CLVER_4_0211 <= player.client_version_id <= CLVER_5_12):
+                    codec.in_codec.allow_partial_iteration = False
+
+                # PlayerClient.cpp:389-422: the allowedversions list is
+                # checked before the player limit, the list server and any
+                # account work, so a refused build leaves no account trace.
+                allowed = allowed_versions_for(server)
+                if not allowed.allows(player.client_version_id):
+                    logger.info(
+                        f"Refused login for {login.get('username', '')!r}: "
+                        f"client version {protocol!r} not allowed")
+                    await player.disconnect(allowed.disconnect_message())
+                    return False
 
             # Store account info
             player.account_name = login.get('username', f'player_{player.id}')
@@ -282,13 +345,16 @@ class LoginService:
         serverlist_connected = build_serverlist_connected() if connected else b''
         if connection_type & PLTYPE.ANYCLIENT:
             lead = serverlist_connected + build_clear_weapons()
-            # PlayerClient.cpp:494-512: PLO_BIGMAP then PLO_MINIMAP follow
-            # the reset when the option is exactly four comma tokens.
-            for option, build in (('bigmap', build_bigmap),
-                                  ('minimap', build_minimap)):
-                text = map_option_text(getattr(player.server.config, option, ''))
-                if text is not None:
-                    lead += build(text)
+            # PlayerClient.cpp:502-520: PLO_BIGMAP then PLO_MINIMAP follow
+            # the reset when the option is exactly four comma tokens, for
+            # clients from 2.1 on.
+            if client_version(player) >= 2.1:
+                for option, build in (('bigmap', build_bigmap),
+                                      ('minimap', build_minimap)):
+                    text = map_option_text(
+                        getattr(player.server.config, option, ''))
+                    if text is not None:
+                        lead += build(text)
             # PlayerClient.cpp:524-536: stage 0 ends with the staff guilds,
             # then (from 2.1) the status labels, both ahead of the props.
             lead += self._staff_guilds_packet()

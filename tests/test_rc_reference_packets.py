@@ -179,6 +179,7 @@ def test_file_browser_upload_raw_newline_round_trips(tmp_path):
         _unhandled_packet_ids=set(),
         _raw_packet_size=None,
         _raw_packet_data=bytearray(),
+        session=SimpleNamespace(decrypt_packet=lambda packet: packet),
     )
     connection._dispatch_packet = MethodType(Player._dispatch_packet, connection)
 

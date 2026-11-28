@@ -125,6 +125,10 @@ class Player(LevelTransitions, MovementHandlers, CombatHandlers, ItemHandlers,
             # Wait for login packet
             if not await self._handle_login():
                 return
+            # Bytes that followed the login frame in the same reads
+            # (PlayerLogin hands its leftover buffer on, PlayerLogin.cpp:108).
+            if len(self._buffer) and self.connected:
+                await self._process_data(b"")
 
             # Main packet loop
             while self.connected:
@@ -248,19 +252,33 @@ class Player(LevelTransitions, MovementHandlers, CombatHandlers, ItemHandlers,
                 packet_bytes = bytes(self._raw_packet_data)
                 self._raw_packet_size = None
                 self._raw_packet_data.clear()
+                # IPacketHandler.h:321-339 runs the GEN_3 per-packet decrypt
+                # on a raw chunk too; followed as written (whether a 1.41-2.18
+                # client inserts a byte into a raw chunk is not established).
+                packet_bytes = self.session.decrypt_packet(packet_bytes)
                 if packet_bytes:
                     await self._dispatch_packet(
                         packet_bytes[0] - 32, packet_bytes[1:])
                 continue
 
             # Find newline
+            # A final packet without a trailing newline is still a packet:
+            # readString("\n") returns the rest of the buffer when no newline
+            # is found (IPacketHandler.h:334, gs2lib CString.cpp:272-290).
+            # The raw-data branch above is length-driven and carries partial
+            # chunks across bundles, so it has no newline to lose.
             newline = data.find(b'\n', pos)
             if newline == -1:
-                break
+                newline = len(data)
 
             packet_bytes = data[pos:newline]
             pos = newline + 1
 
+            if len(packet_bytes) < 1:
+                continue
+            # GEN_3: one byte was inserted into each packet, removed before
+            # the id is read (IPacketHandler.h:337-339); a no-op otherwise.
+            packet_bytes = self.session.decrypt_packet(packet_bytes)
             if len(packet_bytes) < 1:
                 continue
 

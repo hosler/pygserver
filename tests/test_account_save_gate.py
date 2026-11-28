@@ -111,13 +111,75 @@ def stored(path):
     return json.loads(path.read_text())
 
 
-@pytest.mark.parametrize("type_byte", [9, 2, 0, 4, 8, 7])
+# Bytes 0 (CLIENT) and 4 (CLIENT2) are served (test_classic_login.py);
+# 8 (WEB, a GEN_1 session) and 2 (NPC server) are not.
+@pytest.mark.parametrize("type_byte", [9, 2, 8, 7])
 async def test_unsupported_type_byte_leaves_account_untouched(world, type_byte):
     server, manager, path = world
     before = path.read_bytes()
     player = await run_session(server, manager, [login_bytes("victim", type_byte)])
     assert path.read_bytes() == before
     assert player.account_name == ""  # dropped before taking an identity
+
+
+def classic_login_bytes(account, type_byte, token, key=True):
+    builder = PacketBuilder().write_gchar(type_byte)
+    if key:
+        builder.write_gchar(7)
+    body = (builder.write_string(token).write_gstring(account)
+            .write_gstring("pw").build())
+    compressed = zlib.compress(body)
+    return struct.pack(">H", len(compressed)) + compressed
+
+
+# PlayerClient.cpp:389-422: a build outside allowedversions.txt is refused
+# before any account work. The file here is the reference's shipped default
+# (bin/servers/default/config/allowedversions.txt:3-5); unset generation is
+# modern, 5.12 - 6.037.
+STOCK_ALLOWED_VERSIONS = (
+    "[generation-range]\n\n"
+    "classic = GNW13110           // 1.41r1\n"
+    "newmain = GNW03014:GNW28015  // 2.22 - 2.31\n"
+    "modern = G3D14097:G3D0511C   // 5.12 - 6.037\n")
+
+
+@pytest.mark.parametrize("type_byte, token, key", [
+    (0, "GNW13110", True),    # 1.41r1, GEN_3
+    (0, "GSERV018", False),   # 1.32, GEN_2
+    (0, "GNW21033", True),    # 2.18, GEN_3
+    (4, "GNW01113", True),    # 2.21, GEN_4
+    (5, "GNW03014", True),    # 2.22, GEN_5
+    (5, "XXXXXXXX", True),    # unknown token
+    (0, "ZZZZZZZZ", True),    # unknown token on the classic layout
+])
+async def test_version_refusal_leaves_account_untouched(
+        world, tmp_path, type_byte, token, key):
+    server, manager, path = world
+    (tmp_path / "config").mkdir(exist_ok=True)
+    (tmp_path / "config" / "allowedversions.txt").write_text(
+        STOCK_ALLOWED_VERSIONS)
+    before = path.read_bytes()
+    player = await run_session(
+        server, manager, [classic_login_bytes("victim", type_byte, token, key)])
+    assert path.read_bytes() == before
+    assert not player.logged_in
+    sent = b"".join(call.args[0] for call in player.send_raw.await_args_list)
+    assert b"Your client version is not allowed on this server." in sent
+    assert b"Allowed: G3D14097 - G3D0511C" in sent
+
+
+@pytest.mark.parametrize("type_byte, token, key", [
+    (0, "GNW13110", True), (0, "GSERV018", False), (4, "GNW01113", True)])
+async def test_classic_onlystaff_refusal_leaves_account_untouched(
+        world, type_byte, token, key):
+    server, manager, path = world
+    server.config.onlystaff = True
+    server.config.staff = ["admin"]
+    before = path.read_bytes()
+    player = await run_session(
+        server, manager, [classic_login_bytes("victim", type_byte, token, key)])
+    assert not player.logged_in
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("type_byte", [5, 1, 3])

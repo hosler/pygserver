@@ -113,6 +113,7 @@ def test_the_raw_data_size_is_read_unsigned():
     player._raw_packet_size = None
     player._raw_packet_data = bytearray()
     player._dispatch_packet = AsyncMock()
+    player.session = SimpleNamespace(decrypt_packet=lambda packet: packet)
     body = bytes([PLI.RAWDATA + 32, 0x1F, 0x20, 0x20]) + b"\n"
     run(Player._handle_packets(player, body))
     assert player._raw_packet_size == (-16384) & 0xFFFFFFFF

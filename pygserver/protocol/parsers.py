@@ -32,34 +32,60 @@ logger = logging.getLogger(__name__)
 _GATTRIB_IDS = frozenset(
     pid for pid, desc in PLAYER_PROPS.items() if desc.name.startswith('GATTRIB'))
 
+# Login type byte -> cipher generation, for the types whose generation does
+# not depend on the token: PlayerClient::handleLogin (PlayerClient.cpp:300-317)
+# gives CLIENT2 (4) GEN_4 and WEB (8) GEN_1; CLIENT3 (5) and its `default:`
+# arm GEN_5. RC (1) and NC (3) are GEN_2 with no key byte (PlayerRC.cpp:
+# 143-165, PlayerNC.cpp:108-126). CLIENT (0) is decided by its token.
+_LOGIN_TYPE_GENERATION = {1: 2, 3: 2, 4: 4, 8: 1}
+_NO_KEY_LOGIN_TYPES = (1, 3)
+
+
 def parse_login_packet(data: bytes) -> dict:
     """
     Parse login packet from client.
 
-    Login packet format (after zlib decompression):
-    [client_type+32][encryption_key+32 if generation > 3][protocol_string:8bytes]
-    [username_len+32][username][password_len+32][password]
-    [build_len+32][build]?[client_info]
+    Login packet format (after zlib decompression), PlayerClient.cpp:298-358:
+    [type GCHAR][key GCHAR, absent for RC/NC and a no-key CLIENT][token 8]
+    [account GUCHAR-len][password GUCHAR-len][identity: the rest of the line]
+
+    A type-0 (CLIENT) login whose eight bytes after the type are a token the
+    version table knows is the no-key GEN_2 layout; otherwise a key byte
+    sits first and the session is GEN_3 (PlayerClient.cpp:320-331, "1.41
+    registers itself as PLTYPE_CLIENT, but does include an encryption key").
 
     Returns:
-        Dict with: client_type, encryption_key, protocol, username, password, client_info
+        Dict with: client_type, encryption_generation, encryption_key,
+        protocol, username, password, client_info (and build when the
+        identity starts with a GCHAR-length string)
     """
+    # Local import: pygserver.handlers imports the packet modules.
+    from ..handlers.versions import CLVER_UNKNOWN, version_id
+
     reader = PacketReader(data)
 
     # PlayerClient.cpp:298: `1 << readGChar()`, a signed read.
     client_type = reader.read_gchar_signed()
-    # RC (bit index 1) and NC (bit index 3) negotiate generation 2 before the
-    # rest of the login is read, so neither puts a key byte on the wire. Keep
-    # CLIENT (0) and all other types on the established generation-5 path:
-    # this server only supports 6.037 game clients, and guessing at legacy
-    # CLIENT behavior here would risk shifting their working login packets.
-    encryption_generation = 2 if client_type in (1, 3) else 5
+    has_key = client_type not in _NO_KEY_LOGIN_TYPES
+    if client_type == 0:
+        # PlayerClient.cpp:320-331: readChars(8) right after the type byte
+        # (clamped at the end of the packet, CString.cpp:262-270); a known
+        # token means no key byte and GEN_2, anything else rewinds to the
+        # key byte and GEN_3.
+        probe = data[1:9].decode('latin-1')
+        if version_id(probe) != CLVER_UNKNOWN:
+            encryption_generation = 2
+            has_key = False
+        else:
+            encryption_generation = 3
+    else:
+        encryption_generation = _LOGIN_TYPE_GENERATION.get(client_type, 5)
 
     result = {
         'client_type': client_type,
         'encryption_generation': encryption_generation,
-        'encryption_key': (reader.read_gchar()
-                           if encryption_generation > 3 else 0),
+        # PlayerClient.cpp:335: static_cast<unsigned char>(readGChar()).
+        'encryption_key': reader.read_gchar() if has_key else 0,
         'protocol': reader.read_string(8),
         'username': reader.read_gstring(),
         'password': reader.read_gstring(),
