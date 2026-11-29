@@ -1,0 +1,22 @@
+{
+  "terrain": {
+    "generator": {"type": "hills", "seed": 7, "base": 20, "amplitude": 30, "wavelength": 8},
+    "squaresize": 8,
+    "materials": ["sand", "grass", "rock"],
+    "name": "Terrain"
+  },
+  "sun": {"direction": [0.57735, 0.57735, -0.57735], "color": [0.9, 0.9, 0.85, 1.0], "ambient": [0.35, 0.35, 0.4, 1.0]},
+  "sky": {
+    "textures": ["sky_fr", "sky_rt", "sky_bk", "sky_lf", "sky_up", "sky_dn"],
+    "visibledistance": 600,
+    "fogcolor": [0.55, 0.65, 0.8],
+    "solidcolor": [0.45, 0.62, 0.9]
+  },
+  "objects": [
+    {"name": "Signpost", "position": [6, 14, 18], "scale": [1, 1, 4]},
+    {"name": "Crate", "position": [-6, 14, 18], "rotation": [0, 0, 1, 0.6], "scale": [3, 3, 3]},
+    {"name": "Tower", "position": [0, 30, 21], "scale": [4, 4, 12]}
+  ],
+  "spawn": [0, 0, 18],
+  "camera": [0, -6, 3]
+}

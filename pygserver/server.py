@@ -12,6 +12,7 @@ import time
 from typing import Dict, Optional, Set, List
 from pathlib import Path
 
+from .world3d import active_world3d
 from .level_cache import reset_for_all_players
 from .attachments import absolute_position, clear_attachment
 
@@ -116,6 +117,13 @@ class GameServer:
         # Remote IP (set by list server)
         self.remote_ip = ""
 
+        # pygserver's own 3D extension (world3d/): the world and its UDP
+        # endpoint on port + 1, only with `enable3d = true`. Read once here,
+        # like `servermode`: an RC option edit takes effect at the next start.
+        self.enable3d = bool(getattr(self.config, 'enable3d', False))
+        self.world3d = None
+        self._endpoint3d = None
+
         # Asyncio server
         self._server: Optional[asyncio.Server] = None
         self._last_heartbeat = 0.0
@@ -129,27 +137,57 @@ class GameServer:
         # Initialize all subsystems
         await self._init_subsystems()
 
-        # Load world data
-        await self._load_world()
+        # The 3D UDP endpoint is already bound (in _init_subsystems, before
+        # the list server registers); it closes if the start fails from here.
+        try:
+            # Load world data
+            await self._load_world()
 
-        # Start TCP server
-        self._server = await asyncio.start_server(
-            self._handle_connection,
-            self.config.host,
-            self.config.port
-        )
+            # Start TCP server
+            self._server = await asyncio.start_server(
+                self._handle_connection,
+                self.config.host,
+                self.config.port
+            )
+        except BaseException:
+            await self._stop_endpoint3d()
+            raise
 
         self.running = True
         logger.info(f"Server listening on {self.config.host}:{self.config.port}")
 
         # Run main loop
-        async with self._server:
-            await self._main_loop()
+        try:
+            async with self._server:
+                await self._main_loop()
+        finally:
+            await self._stop_endpoint3d()
+
+    async def _start_endpoint3d(self):
+        """Open the 3D link's UDP endpoint on the game port + 1. A failed bind
+        turns 3D off: the server runs, and registers, as a plain 2D server."""
+        from .world3d.udp import open_endpoint
+        port = self.config.port + 1
+        try:
+            if not 0 < port <= 65535:     # serverport 65535 has no port + 1
+                raise ValueError("UDP port %d is out of range" % port)
+            self._endpoint3d = await open_endpoint(self.world3d, self.config.host, port)
+        except (OSError, OverflowError, ValueError) as e:
+            logger.error(f"3D endpoint could not bind UDP {self.config.host}:{port}: {e}; 3D is off")
+            self.world3d = None
+            return
+        logger.info(f"3D link listening on UDP {self.config.host}:{port}")
+
+    async def _stop_endpoint3d(self):
+        endpoint, self._endpoint3d = self._endpoint3d, None
+        if endpoint is not None:
+            await endpoint.close()
 
     async def stop(self):
         """Stop the game server."""
         logger.info("Stopping server...")
         self.running = False
+        await self._stop_endpoint3d()
 
         # Disconnect all players
         for player in list(self.players.values()):
@@ -230,6 +268,15 @@ class GameServer:
         # Server-local serverlist-chat / IRC channels
         from .irc import IrcManager
         self.irc_manager = IrcManager(self)
+
+        # The 3D world (before the list server, which advertises it).
+        if self.enable3d:
+            from .world3d import load_for_server
+            loop = asyncio.get_running_loop()
+            self.world3d = await loop.run_in_executor(None, load_for_server, self)
+            # Bind UDP before the list server registers the "3 " entry.
+            if self.world3d is not None:
+                await self._start_endpoint3d()
 
         # List server client
         from .listserver import ServerListClient
@@ -441,6 +488,10 @@ class GameServer:
 
     async def _remove_player(self, player: Player):
         """Remove a player from the server."""
+        world3d = active_world3d(self)
+        if world3d is not None:
+            # A TCP logout closes the player's 3D link (world3d/world3d.py).
+            world3d.player_left(player)
         player.npc_id = 0
         clear_attachment(player)
         manager = getattr(self, 'combat_manager', None)

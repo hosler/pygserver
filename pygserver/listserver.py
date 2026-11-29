@@ -20,6 +20,7 @@ from reborn_protocol import (
 )
 # The server's codec, so `>> (char)text.length()` and readGUShort behave as
 # in ServerList.cpp (wrap, then clamp at 223; unsigned reads).
+from .world3d import active_world3d
 from .protocol.packet_codec import PacketBuilder, PacketReader
 from reborn_protocol.props import PLAYER_PROPS, encode_value
 
@@ -269,10 +270,11 @@ class ServerListClient:
         await self._send_packet(packet.build())
 
         # Send NEWSERVER with full server info
+        name = self._advertised_name()
         packet = PacketBuilder()
         packet.write_gchar(SVO.NEWSERVER)
-        packet.write_gchar(len(self.config.name))
-        packet.write_bytes(self.config.name.encode('latin1'))
+        packet.write_gchar(len(name))
+        packet.write_bytes(name.encode('latin1'))
         packet.write_gchar(len(self.config.description))
         packet.write_bytes(self.config.description.encode('latin1'))
         packet.write_gchar(len(self.config.language))
@@ -304,10 +306,25 @@ class ServerListClient:
         # Send player list
         await self.send_players()
 
+    def _serves_3d(self) -> bool:
+        return active_world3d(self.server) is not None
+
+    def _advertised_name(self) -> str:
+        """The list entry name. A server with our 3D side on is a "3 " entry,
+        the prefix the 3D clients pick their servers by; in `onlystaff` mode
+        (HQ level 0, ServerList.cpp:276-279) it keeps the plain name."""
+        name = self.config.name
+        if getattr(self.config, 'onlystaff', False) is True:
+            return name
+        return "3 " + name if self._serves_3d() else name
+
     def _effective_hq_level(self) -> int:
-        """ServerList.cpp:276-279: `onlystaff` reports HQ level 0."""
+        """ServerList.cpp:276-279: `onlystaff` reports HQ level 0. A 3D
+        server (our extension) reports HQ level 4."""
         if getattr(self.config, 'onlystaff', False) is True:
             return 0
+        if self._serves_3d():
+            return 4
         return self.config.hq_level
 
     async def _send_hq_level(self):

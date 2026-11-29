@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 from reborn_protocol.constants import PLTYPE
 
+from .world3d import active_world3d
 from .protocol.constants import PLPROP
 from .allowed_versions import allowed_versions_for
 from .handlers.versions import (
@@ -226,6 +227,10 @@ class LoginService:
                     return False
 
             password = login.get('password', '')
+            world3d = active_world3d(server)
+            if world3d is not None and game_client:
+                # Only a keyed digest, for pairing the 3D link (world3d.py).
+                world3d.remember_login(player, password)
             if server.config.verify_login and account_manager:
                 if not account_manager.verify_password(player.account_name, password):
                     await player.disconnect("Invalid password")
@@ -344,6 +349,11 @@ class LoginService:
         connected = bool(listserver and listserver.connected)
         serverlist_connected = build_serverlist_connected() if connected else b''
         if connection_type & PLTYPE.ANYCLIENT:
+            # Our 3D extension: the 3D client does not start its UDP link
+            # without packet 190, so a 3D server always sends it to a game
+            # client (no login type says "3D"). Unchanged with 3D off.
+            if not connected and active_world3d(player.server) is not None:
+                serverlist_connected = build_serverlist_connected()
             lead = serverlist_connected + build_clear_weapons()
             # PlayerClient.cpp:502-520: PLO_BIGMAP then PLO_MINIMAP follow
             # the reset when the option is exactly four comma tokens, for

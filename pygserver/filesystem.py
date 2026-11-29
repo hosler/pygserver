@@ -18,6 +18,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional, List, Dict, Set, Tuple, BinaryIO
 
+from .world3d import active_world3d
 from .protocol.constants import PLO
 from .text_safety import has_control_chars
 from .protocol.packets import (
@@ -68,6 +69,14 @@ class PendingDownload:
     total_size: int
     sent_bytes: int = 0
     player_id: int = 0
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 class FileSystem:
@@ -168,6 +177,10 @@ class FileSystem:
         if await self.refuse_level_file(player, filename):
             return
 
+        world3d = active_world3d(self.server)
+        if world3d is not None and await self._send_3d_file(player, filename, world3d):
+            return
+
         # Find file
         file_path = self._find_file(filename)
         if not file_path:
@@ -178,6 +191,59 @@ class FileSystem:
 
         self.remember_sent_file(player, filename)
         await self.send_resolved_file(player, filename, file_path)
+
+    # -- our 3D extension (world3d/) -------------------------------------------------
+
+    # Image types a 3D client's bare texture stem may name, in the order tried.
+    ASSET_3D_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tga', '.dds')
+    HEIGHTS_INFO = 'heights.info'
+
+    async def _send_3d_file(self, player: 'Player', filename: str, world3d) -> bool:
+        """The 3D client's requests the 2D path cannot answer: `heights.info`
+        comes from the world definition, and a bare texture stem (no
+        extension) resolves through find_3d_asset. False to fall through to
+        the normal lookup (which also sends the failure packet)."""
+        if filename == self.HEIGHTS_INFO and world3d.definition.heights_info:
+            data = world3d.definition.heights_info
+            packet = build_file(filename, data, world3d.definition.mod_time)
+            await player.send_raw(build_raw_data_announcement(len(packet)) + packet)
+            return True
+        path = self.find_3d_asset(filename)
+        if path is None:
+            return False
+        self.remember_sent_file(player, filename)
+        await self.send_resolved_file(player, filename, path)
+        return True
+
+    def find_3d_asset(self, stem: str) -> Optional[Path]:
+        """A texture named by its bare stem: `<stem><ext>` for the image
+        extensions above, case-insensitively, inside the public folders only
+        (the same index `_find_file` uses: no level files, nothing outside
+        those folders, no link leaving its folder). None when nothing matches."""
+        if (not isinstance(stem, str) or not stem or '.' in stem
+                or not self.is_bare_filename(stem)):
+            return None
+        self._check_folder_options()
+        roots = []
+        for root in self.public_dirs():
+            try:
+                roots.append(root.resolve())
+            except OSError:
+                continue
+        for extension in self.ASSET_3D_EXTENSIONS:
+            name = stem + extension
+            found = self._lookup_public(name)
+            if found is None and self._maybe_rescan():
+                found = self._lookup_public(name)
+            if found is None or self.is_level_file_name(found.name):
+                continue
+            try:
+                real = found.resolve()
+            except OSError:
+                continue
+            if any(_is_under(real, root) for root in roots):
+                return found
+        return None
 
     # Extensions Player::sendFile refuses (Player.cpp:561-563, origin/beta4):
     # a level file never travels over the file path, only as board packets.

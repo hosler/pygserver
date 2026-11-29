@@ -277,6 +277,40 @@ When enabled, the server will:
 - Support account verification (if `verify_login = True`)
 - Automatically reconnect if disconnected
 
+### 3D world (our extension, off by default)
+
+The reference server has no 3D side. With `enable3d = true` pygserver also
+serves a 3D world to the 3D client (`pygserver/world3d/`):
+
+```ini
+enable3d = true
+world3dfile = config/world3d.json   # default; must stay inside the server folder
+```
+
+- The server reads the world once at start from `world3dfile`: terrain (a
+  heightmap or a seeded generator), sun, sky, named objects and a spawn point.
+  `pygserver/world3d/config3d.py` documents the format. `config/world3d.json`
+  is a small example.
+- The 3D link listens on UDP `serverport + 1`. The server makes a link only for
+  a game client that is logged in over TCP with the same account, address and
+  password.
+- The UDP endpoint limits cost, never bans: a source IP can be forged. Unlinked
+  datagrams share a per-IP budget (about 100/s, burst 200; over it they are
+  dropped and counted, and the budget refills). A connect request with a valid
+  challenge digest for its exact address skips that budget. Challenge requests
+  (each draws a 21-byte reply) have per-IP and global budgets; a linked address
+  has its own small one (1/s, burst 2). A link's datagrams have a per-link budget.
+- Game clients get packet 190 at login. Bare texture names resolve to images in
+  the public folders. `heights.info` comes from the world. The list server entry
+  gets the `3 ` prefix and HQ level 4 (with `onlystaff` on: the plain name and
+  HQ level 0). If the UDP port cannot be bound (or `serverport` is 65535), the server runs and registers
+  as a plain 2D server.
+- Each 3D client sees the nearest 64 other players within the sky's visible
+  distance (default 500 m). Positions in that view refresh at most 10 times a
+  second. Chat and nickname changes go out on the tick they happen.
+
+With `enable3d` off, the server sends the same bytes as before.
+
 ## GS2 clientside scripting
 
 Weapons in `weapons/weapon<name>.txt` (GRAWP001 format) and script classes in

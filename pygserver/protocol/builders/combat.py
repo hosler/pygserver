@@ -150,6 +150,18 @@ def build_relay(packet_id: int, payload: bytes,
     return builder.build()
 
 
+def build_trigger_action_body(npc_id: int, x: float, y: float, action: str) -> bytes:
+    """The body of a PLI_TRIGGERACTION as the server reads it (after the
+    packet id): {GUINT3 npc id}{GCHAR x * 2}{GCHAR y * 2}{action}
+    (msgPLI_TRIGGERACTION, PlayerClientPackets.cpp). Used to run a 3D
+    client's text-channel trigger through the same TCP handler."""
+    builder = PacketBuilder().write_gint3(max(0, int(npc_id)))
+    for tiles in (x, y):
+        builder.write_gchar(max(0, min(223, int(float(tiles) * 2))))
+    builder.write_bytes(action.encode('latin-1', errors='replace'))
+    return builder.build()
+
+
 def build_throw_carried(player_id: int) -> bytes:
     """Build PLO_THROWCARRIED packet.
 

@@ -376,6 +376,12 @@ class ServerConfig:
     # player's gralats (PlayerProps.cpp:1205-1210).
     normaladminscanchangegralats: bool = True
 
+    # pygserver's own 3D extension (the reference server has no 3D side):
+    # `enable3d` opens the UDP link on serverport + 1 and serves the world in
+    # `world3dfile`, a path under the server directory. Read once at start.
+    enable3d: bool = False
+    world3dfile: str = "config/world3d.json"
+
     # Player.cpp:701: `onlystaff` refuses every non-staff login and makes the
     # list server report HQ level 0 (ServerList.cpp:276,479).
     onlystaff: bool = False
@@ -493,8 +499,33 @@ class ServerConfig:
         config.accounts_dir = str(server_path / "accounts")
         config.weapons_dir = str(server_path / "weapons")
         config.npcs_dir = str(server_path / "npcs")
+        if config.enable3d and config.resolve_world3d_path() is None:
+            logger.error("world3dfile %r is not a file inside %s",
+                         config.world3dfile, server_path)
 
         return config
+
+    def resolve_world3d_path(self) -> Optional[Path]:
+        """`world3dfile` as a regular file inside `base_dir`, else None.
+
+        A relative path only: no absolute path, no `..`, and the real path
+        (symlinks followed) must stay inside the real server directory.
+        """
+        name = self.world3dfile
+        if not isinstance(name, str) or not name or '\0' in name:
+            return None
+        relative = Path(name.replace('\\', '/'))
+        if relative.is_absolute() or '..' in relative.parts:
+            return None
+        try:
+            root = Path(os.path.realpath(self.base_dir))
+            real = Path(os.path.realpath(root / relative))
+            real.relative_to(root)
+            if not real.is_file():
+                return None
+        except (OSError, ValueError):
+            return None
+        return real
 
     def _apply_script_engine_gs1(self, path) -> None:
         """Read the options this server honours from scriptengine-gs1.txt
@@ -553,6 +584,10 @@ class ServerConfig:
                             config.url = value
                         elif key == 'serverport':
                             config.port = int(scalar)
+                        elif key == 'enable3d':
+                            config.enable3d = scalar.lower() == 'true'
+                        elif key == 'world3dfile':
+                            config.world3dfile = scalar
                         elif key == 'villager_count':
                             # pygserver-only option: how many VillagerNPCs
                             # spawn on the start level (server.py:291).
@@ -747,6 +782,10 @@ class ServerConfig:
                   for band, seconds in enumerate(self.aptime)]
         if self.servermode and self.servermode != "normal":
             lines.append(f"servermode = {self.servermode}")
+        if self.enable3d:
+            lines.append("enable3d = true")
+        if self.world3dfile != "config/world3d.json":
+            lines.append(f"world3dfile = {self.world3dfile}")
         for key in ('generation', 'default_scriptengine',
                     'default_scriptengine_client',
                     'default_scriptengine_server'):
