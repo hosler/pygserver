@@ -9,6 +9,8 @@ pygserver's own format (the reference server has no 3D side). One JSON object::
              "materialmap": [[id, ...] x 256] x 256 (ids index "materials")
         "squaresize": 8,               1..64 metres per square
         "materials": ["grass", ...],   1..31 texture names, written to heights.info
+        "flatten": [{"center": [x, y], "radius": 30, "falloff": 20, "height": 14}],   optional
+        "assign": {...},               optional, see below
         "repeat": false,               optional
         "name": "Terrain"              optional
       },
@@ -17,10 +19,38 @@ pygserver's own format (the reference server has no 3D side). One JSON object::
               "solidcolor": [r, g, b]},
       "objects": [{"name": "Crate", "shape": "", "skin": "", "position": [x, y, z],
                    "rotation": [ax, ay, az, angle], "scale": [x, y, z]}],
-      "spawn": [x, y, z],
+      "spawn": [x, y, z],              "groundspawn": true is optional (z above the terrain)
       "camera": [dx, dy, dz],          optional offset of the follow camera
       "playershape": ""                optional shape of every player's object
     }
+
+Grid square (i, j) is at world x = (i - 128) * squaresize, y = (j - 128) * squaresize, so the
+world is centred on the origin and a position in metres is the same in every list below.
+
+``flatten`` (generated or explicit heights): each entry eases the ground toward ``height``
+(default: the ground height at ``center``) inside ``radius`` metres, blending back over
+``falloff`` metres. Entries apply in order. Use it for a village green or a field.
+
+``assign`` gives each square one material (the 3D client draws one texture per square; a
+``materialmap`` does the same by hand, and the two exclude each other)::
+
+    "assign": {"default": "grass", "seed": 3,
+               "rules": [{"material": "sand", "maxheight": 6},
+                         {"material": "rock", "minslope": 0.6},
+                         {"material": "dirt", "noise": {"scale": 24, "min": 0.7}}],
+               "paths": [{"material": "dirt", "width": 4, "points": [[0, 0], [40, 20]]}]}
+
+A rule matches a square when every limit it names holds: ``minheight``/``maxheight`` (metres),
+``minslope``/``maxslope`` (rise over run between neighbouring squares, 0 flat, 1 is 45 degrees)
+and ``noise`` ({"scale": metres per blob, "min": 0..1, "max": 0..1} of a smooth noise from
+``seed``). The first matching rule wins; ``default`` (a name from ``materials``, the first
+one when left out) takes the rest. ``paths`` are painted last: a ribbon of ``width`` metres
+along the polyline ``points``. Without ``assign`` and ``materialmap``, a generated terrain
+takes its materials by equal height bands, lowest first.
+
+Objects take an optional ``"ground": true``: the z of ``position`` is then metres above the
+terrain at (x, y), so a shape can be placed without knowing the height. The world's
+``"groundspawn": true`` does the same for ``spawn``.
 
 Everything is strict: an unknown key, a wrong type, a non-finite or out-of-range number, a
 grid of the wrong size or a name that is not a bare file name raises :class:`World3DError`
@@ -52,6 +82,12 @@ MAX_HEIGHT_M = 4095.0
 MAX_POSITION_M = 1.0e5
 MAX_SCALE = 1.0e3
 MAX_DEPTH = 32
+MAX_FLATTEN = 64
+MAX_RULES = 64
+MAX_PATHS = 64
+MAX_PATH_POINTS = 256
+#: Square tests a terrain's flatten and path work may cost together (a hostile world is refused).
+MAX_TERRAIN_WORK = 3_000_000
 
 _BARE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
 _TEXT = re.compile(r"^[\x20-\x7e]*$")
@@ -178,9 +214,169 @@ def _bands(heights: List[List[float]], count: int) -> Optional[List[List[int]]]:
     return [[min(count - 1, int((h - lo) / step)) for h in row] for row in heights]
 
 
+
+def _smooth(t: float) -> float:
+    t = min(max(t, 0.0), 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _hash01(ix: int, iy: int, seed: int) -> float:
+    n = (ix * 374761393 + iy * 668265263 + seed * 2246822519) & 0xFFFFFFFF
+    n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
+    n ^= n >> 16
+    return n / 4294967295.0
+
+
+def _noise(x: float, y: float, scale: float, seed: int) -> float:
+    """Smooth value noise, 0..1, with blobs about ``scale`` metres across."""
+    u, v = x / scale, y / scale
+    x0, y0 = math.floor(u), math.floor(v)
+    fx, fy = _smooth(u - x0), _smooth(v - y0)
+    a = _hash01(x0, y0, seed) * (1 - fx) + _hash01(x0 + 1, y0, seed) * fx
+    b = _hash01(x0, y0 + 1, seed) * (1 - fx) + _hash01(x0 + 1, y0 + 1, seed) * fx
+    return a * (1 - fy) + b * fy
+
+
+def ground_height(heights: Sequence[Sequence[float]], square: int, x: float, y: float) -> float:
+    """Terrain height at world (x, y): bilinear between the four squares around it, as the 3D
+    client walks it. Outside the grid the nearest edge square is used."""
+    gx = min(max(x / square + 128.0, 0.0), GRID - 1.0)
+    gy = min(max(y / square + 128.0, 0.0), GRID - 1.0)
+    sx, sy = min(int(gx), GRID - 2), min(int(gy), GRID - 2)
+    tx, ty = gx - sx, gy - sy
+    h = heights
+    return ((h[sy][sx] * (1 - tx) + h[sy][sx + 1] * tx) * (1 - ty)
+            + (h[sy + 1][sx] * (1 - tx) + h[sy + 1][sx + 1] * tx) * ty)
+
+
+class _Work:
+    """A shared budget for square tests, so a hostile world cannot make the load run for minutes."""
+
+    def __init__(self) -> None:
+        self.left = MAX_TERRAIN_WORK
+
+    def spend(self, n: int) -> None:
+        self.left -= n
+        if self.left < 0:
+            raise World3DError("terrain flatten, path and material rule work is too expensive (reduce radii, widths or rules)")
+
+
+def _flatten(heights: List[List[float]], square: int, v: Any, work: _Work) -> None:
+    if not isinstance(v, list) or len(v) > MAX_FLATTEN:
+        raise World3DError("terrain flatten must be a list of at most %d entries" % MAX_FLATTEN)
+    limit = 128.0 * square
+    for i, raw in enumerate(v):
+        where = "terrain flatten %d" % i
+        f = _obj(where, raw, ("center", "radius"), ("falloff", "height"))
+        cx, cy = _vec(where + " center", f["center"], 2, -limit, limit)
+        radius = _num(where + " radius", f["radius"], 0.0, 2.0 * limit)
+        falloff = _num(where + " falloff", f.get("falloff", radius / 2), 0.0, 2.0 * limit)
+        target = (_num(where + " height", f["height"], -MAX_HEIGHT_M, MAX_HEIGHT_M) if "height" in f
+                  else ground_height(heights, square, cx, cy))
+        reach = radius + falloff
+        x0 = max(0, int((cx - reach) / square + 128.0))
+        x1 = min(GRID - 1, int((cx + reach) / square + 128.0) + 1)
+        y0 = max(0, int((cy - reach) / square + 128.0))
+        y1 = min(GRID - 1, int((cy + reach) / square + 128.0) + 1)
+        work.spend((x1 - x0 + 1) * (y1 - y0 + 1))
+        for j in range(y0, y1 + 1):
+            wy = (j - 128) * square
+            row = heights[j]
+            for k in range(x0, x1 + 1):
+                d = math.hypot((k - 128) * square - cx, wy - cy)
+                w = 1.0 if d <= radius else (1.0 - _smooth((d - radius) / falloff) if falloff > 0 and d < reach
+                                             else 0.0)
+                if w > 0.0:
+                    row[k] = row[k] * (1.0 - w) + target * w
+
+
+def _material_index(where: str, v: Any, materials: Sequence[str]) -> int:
+    if not isinstance(v, str) or v not in materials:
+        raise World3DError("%s must name one of the terrain materials" % where)
+    return list(materials).index(v)
+
+
+def _assign(heights: List[List[float]], square: int, materials: Sequence[str], v: Any,
+            work: _Work) -> List[List[int]]:
+    a = _obj("terrain assign", v, (), ("default", "rules", "paths", "seed"))
+    default = _material_index("terrain assign default", a["default"], materials) if "default" in a else 0
+    seed = _int("terrain assign seed", a.get("seed", 0), 0, (1 << 31) - 1)
+    rules_raw = a.get("rules", [])
+    if not isinstance(rules_raw, list) or len(rules_raw) > MAX_RULES:
+        raise World3DError("terrain assign rules must be a list of at most %d rules" % MAX_RULES)
+    rules = []
+    for i, raw in enumerate(rules_raw):
+        where = "terrain assign rule %d" % i
+        r = _obj(where, raw, ("material",), ("minheight", "maxheight", "minslope", "maxslope", "noise"))
+        noise = None
+        if "noise" in r:
+            n = _obj(where + " noise", r["noise"], ("scale",), ("min", "max"))
+            noise = (_num(where + " noise scale", n["scale"], 1.0, 1.0e5),
+                     _num(where + " noise min", n.get("min", 0.0), 0.0, 1.0),
+                     _num(where + " noise max", n.get("max", 1.0), 0.0, 1.0))
+        rules.append((_material_index(where + " material", r["material"], materials),
+                      _num(where + " minheight", r.get("minheight", -MAX_HEIGHT_M), -MAX_HEIGHT_M, MAX_HEIGHT_M),
+                      _num(where + " maxheight", r.get("maxheight", MAX_HEIGHT_M), -MAX_HEIGHT_M, MAX_HEIGHT_M),
+                      _num(where + " minslope", r.get("minslope", 0.0), 0.0, 1.0e3),
+                      _num(where + " maxslope", r.get("maxslope", 1.0e3), 0.0, 1.0e3), noise))
+    # Charge the rule loop up front: a square costs 1, each rule 1/2 (its range tests) and each
+    # distinct noise field 4 (it is evaluated once per square, however many rules share it).
+    fields = {(n[0], seed + m) for m, _, _, _, _, n in rules if n is not None}
+    work.spend(GRID * GRID * (2 + len(rules) + 8 * len(fields)) // 2)
+    ids = [[default] * GRID for _ in range(GRID)]
+    for j in range(GRID):
+        for k in range(GRID):
+            h = heights[j][k]
+            dx = (heights[j][min(k + 1, GRID - 1)] - heights[j][max(k - 1, 0)]) / (square * (2 if 0 < k < GRID - 1 else 1))
+            dy = (heights[min(j + 1, GRID - 1)][k] - heights[max(j - 1, 0)][k]) / (square * (2 if 0 < j < GRID - 1 else 1))
+            slope = math.hypot(dx, dy)
+            cache: Dict[Tuple[float, int], float] = {}
+            for mat, lo_h, hi_h, lo_s, hi_s, noise in rules:
+                if not (lo_h <= h <= hi_h and lo_s <= slope <= hi_s):
+                    continue
+                if noise is not None:
+                    key = (noise[0], seed + mat)
+                    value = cache.get(key)
+                    if value is None:
+                        value = cache[key] = _noise((k - 128) * square, (j - 128) * square, key[0], key[1])
+                    if not noise[1] <= value <= noise[2]:
+                        continue
+                ids[j][k] = mat
+                break
+    paths = a.get("paths", [])
+    if not isinstance(paths, list) or len(paths) > MAX_PATHS:
+        raise World3DError("terrain assign paths must be a list of at most %d paths" % MAX_PATHS)
+    limit = 128.0 * square
+    for i, raw in enumerate(paths):
+        where = "terrain assign path %d" % i
+        p = _obj(where, raw, ("material", "width", "points"))
+        mat = _material_index(where + " material", p["material"], materials)
+        half = _num(where + " width", p["width"], 0.1, 256.0) / 2.0
+        pts = p["points"]
+        if not isinstance(pts, list) or not 1 <= len(pts) <= MAX_PATH_POINTS:
+            raise World3DError("%s points must be a list of 1..%d points" % (where, MAX_PATH_POINTS))
+        pts = [_vec("%s point %d" % (where, n), pt, 2, -limit, limit) for n, pt in enumerate(pts)]
+        for (ax, ay), (bx, by) in zip(pts, pts[1:] or pts):
+            x0 = max(0, int((min(ax, bx) - half) / square + 128.0))
+            x1 = min(GRID - 1, int((max(ax, bx) + half) / square + 128.0) + 1)
+            y0 = max(0, int((min(ay, by) - half) / square + 128.0))
+            y1 = min(GRID - 1, int((max(ay, by) + half) / square + 128.0) + 1)
+            work.spend((x1 - x0 + 1) * (y1 - y0 + 1))
+            ex, ey = bx - ax, by - ay
+            length2 = ex * ex + ey * ey
+            for j in range(y0, y1 + 1):
+                py = (j - 128) * square
+                for k in range(x0, x1 + 1):
+                    px = (k - 128) * square
+                    t = 0.0 if length2 == 0 else min(max(((px - ax) * ex + (py - ay) * ey) / length2, 0.0), 1.0)
+                    if math.hypot(px - (ax + ex * t), py - (ay + ey * t)) <= half:
+                        ids[j][k] = mat
+    return ids
+
+
 def _terrain(v: Any) -> Tuple[TerrainSpec, float, float, float]:
     t = _obj("terrain", v, ("squaresize", "materials"),
-             ("generator", "heightmap", "materialmap", "repeat", "name"))
+             ("generator", "heightmap", "materialmap", "repeat", "name", "flatten", "assign"))
     if ("generator" in t) == ("heightmap" in t):
         raise World3DError("terrain needs exactly one of generator and heightmap")
     square = _int("terrain squaresize", t["squaresize"], MIN_SQUARE_SIZE, MAX_SQUARE_SIZE)
@@ -201,13 +397,20 @@ def _terrain(v: Any) -> Tuple[TerrainSpec, float, float, float]:
         amplitude = _num("terrain generator amplitude", g.get("amplitude", 12.0), 0.0, 1000.0)
         wavelength = _num("terrain generator wavelength", g.get("wavelength", 40.0), 1.0, 10000.0)
         heights = generate_hills(seed, base, amplitude, wavelength)
-        mat_map = _bands(heights, len(materials))
+        mat_map = None if "assign" in t else _bands(heights, len(materials))
     else:
         heights = _grid("terrain heightmap", t["heightmap"], _height)
         mat_map = None
         if "materialmap" in t:
             mat_map = _grid("terrain materialmap", t["materialmap"],
                             lambda x: _int("terrain materialmap value", x, 0, len(materials) - 1))
+    work = _Work()
+    if "flatten" in t:
+        _flatten(heights, square, t["flatten"], work)
+    if "assign" in t:
+        if mat_map is not None:
+            raise World3DError("terrain assign and materialmap exclude each other")
+        mat_map = _assign(heights, square, materials, t["assign"], work)
     spec = TerrainSpec(heights, mat_map, tuple(materials), square, repeat, name)
     lo = min(min(r) for r in heights)
     hi = max(max(r) for r in heights)
@@ -242,14 +445,14 @@ def _sky(v: Any) -> SkySpec:
                    name=_text("sky name", s.get("name", d.name), MAX_NAME_BYTES))
 
 
-def _objects(v: Any) -> List[SceneObject]:
+def _objects(v: Any, terrain: Optional[TerrainSpec] = None) -> List[SceneObject]:
     if not isinstance(v, list) or len(v) > MAX_OBJECTS:
         raise World3DError("objects must be a list of at most %d objects" % MAX_OBJECTS)
     out = []
     names = set()
     for i, raw in enumerate(v):
         where = "object %d" % i
-        o = _obj(where, raw, ("name", "position"), ("shape", "skin", "rotation", "scale"))
+        o = _obj(where, raw, ("name", "position"), ("shape", "skin", "rotation", "scale", "ground"))
         name = _text(where + " name", o["name"], MAX_NAME_BYTES)
         if not name or name.lower() in names:
             raise World3DError("%s name must be non-empty and unique" % where)
@@ -257,10 +460,16 @@ def _objects(v: Any) -> List[SceneObject]:
         rot = _vec(where + " rotation", o.get("rotation", [0, 0, 1, 0]), 4, -1.0e3, 1.0e3)
         if not any(rot[:3]):
             raise World3DError("%s rotation axis must not be zero" % where)
+        position = _vec(where + " position", o["position"], 3, -MAX_POSITION_M, MAX_POSITION_M)
+        if _bool(where + " ground", o.get("ground", False)):
+            if terrain is None:
+                raise World3DError("%s ground needs a terrain" % where)
+            position = (position[0], position[1], position[2] + ground_height(
+                terrain.heights, terrain.square_size, position[0], position[1]))
         obj = SceneObject(("world", i), name=name,
                           shape=_file_name(where + " shape", o.get("shape", ""), MAX_SHAPE_BYTES),
                           skin=_file_name(where + " skin", o.get("skin", ""), MAX_SHAPE_BYTES),
-                          position=_vec(where + " position", o["position"], 3, -MAX_POSITION_M, MAX_POSITION_M),
+                          position=position,
                           axis=rot[:3], angle=rot[3],
                           scale=_vec(where + " scale", o.get("scale", [0, 0, 0]), 3, 0.0, MAX_SCALE),
                           flags=0x08 | 0x40)
@@ -281,16 +490,22 @@ def parse_world3d(text: str, mod_time: int = 0) -> World3DDef:
         raise
     except (ValueError, RecursionError) as exc:   # JSON syntax, too many digits, too deep
         raise World3DError("not valid JSON: %s" % str(exc)[:120]) from None
-    w = _obj("world", data, ("spawn",), ("terrain", "sun", "sky", "objects", "camera", "playershape"))
+    w = _obj("world", data, ("spawn",), ("terrain", "sun", "sky", "objects", "camera", "playershape", "groundspawn"))
     terrain = None
     half, lo, hi = 1024.0, 0.0, 0.0
     if "terrain" in w:
         terrain, half, lo, hi = _terrain(w["terrain"])
+    spawn = _vec("spawn", w["spawn"], 3, -MAX_POSITION_M, MAX_POSITION_M)
+    if _bool("groundspawn", w.get("groundspawn", False)):
+        if terrain is None:
+            raise World3DError("groundspawn needs a terrain")
+        spawn = (spawn[0], spawn[1], spawn[2] + ground_height(terrain.heights, terrain.square_size,
+                                                              spawn[0], spawn[1]))
     scene = Scene(terrain=terrain,
                   sun=_sun(w["sun"]) if "sun" in w else None,
                   sky=_sky(w["sky"]) if "sky" in w else None,
-                  objects=_objects(w.get("objects", [])),
-                  spawn=_vec("spawn", w["spawn"], 3, -MAX_POSITION_M, MAX_POSITION_M),
+                  objects=_objects(w.get("objects", []), terrain),
+                  spawn=spawn,
                   camera_offset=_vec("camera", w.get("camera", [0.0, -5.0, 2.0]), 3, -100.0, 100.0),
                   player_shape=_file_name("playershape", w.get("playershape", ""), MAX_SHAPE_BYTES))
     min_z, max_z = lo - 100.0, hi + 1000.0
@@ -311,10 +526,11 @@ def load_world3d(path: Path) -> World3DDef:
         fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
         raise World3DError("cannot open the world file: %s" % exc.strerror) from None
+    st = os.fstat(fd)
+    if not (st.st_mode & 0o170000) == 0o100000:
+        os.close(fd)
+        raise World3DError("the world file is not a regular file")
     with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not (st.st_mode & 0o170000) == 0o100000:
-            raise World3DError("the world file is not a regular file")
         raw = f.read(MAX_FILE_BYTES + 1)
     if len(raw) > MAX_FILE_BYTES:
         raise World3DError("the world file is larger than %d bytes" % MAX_FILE_BYTES)

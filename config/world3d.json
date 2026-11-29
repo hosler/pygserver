@@ -1,22 +1,459 @@
 {
   "terrain": {
-    "generator": {"type": "hills", "seed": 7, "base": 20, "amplitude": 30, "wavelength": 8},
-    "squaresize": 8,
-    "materials": ["sand", "grass", "rock"],
+    "generator": {
+      "type": "hills",
+      "seed": 7,
+      "base": 14,
+      "amplitude": 46,
+      "wavelength": 16
+    },
+    "squaresize": 4,
+    "materials": [
+      "grass",
+      "sand",
+      "rock",
+      "dirt",
+      "stone"
+    ],
+    "flatten": [
+      {
+        "center": [
+          0,
+          0
+        ],
+        "radius": 50,
+        "falloff": 100,
+        "height": 14
+      }
+    ],
+    "assign": {
+      "default": "grass",
+      "seed": 4,
+      "rules": [
+        {
+          "material": "sand",
+          "maxheight": 0
+        },
+        {
+          "material": "rock",
+          "minslope": 0.36
+        },
+        {
+          "material": "dirt",
+          "noise": {
+            "scale": 14,
+            "min": 0.93
+          }
+        }
+      ],
+      "paths": [
+        {
+          "material": "dirt",
+          "width": 4,
+          "points": [
+            [
+              0,
+              -90
+            ],
+            [
+              0,
+              -40
+            ],
+            [
+              2,
+              -10
+            ],
+            [
+              0,
+              6
+            ]
+          ]
+        },
+        {
+          "material": "dirt",
+          "width": 3,
+          "points": [
+            [
+              0,
+              6
+            ],
+            [
+              -14,
+              8
+            ],
+            [
+              -14,
+              12
+            ]
+          ]
+        },
+        {
+          "material": "dirt",
+          "width": 3,
+          "points": [
+            [
+              0,
+              6
+            ],
+            [
+              14,
+              9
+            ],
+            [
+              14,
+              14
+            ]
+          ]
+        },
+        {
+          "material": "dirt",
+          "width": 2.5,
+          "points": [
+            [
+              2,
+              -10
+            ],
+            [
+              24,
+              -8
+            ],
+            [
+              30,
+              6
+            ],
+            [
+              30,
+              14
+            ]
+          ]
+        },
+        {
+          "material": "stone",
+          "width": 10,
+          "points": [
+            [
+              -7,
+              0
+            ],
+            [
+              7,
+              0
+            ]
+          ]
+        }
+      ]
+    },
     "name": "Terrain"
   },
-  "sun": {"direction": [0.57735, 0.57735, -0.57735], "color": [0.9, 0.9, 0.85, 1.0], "ambient": [0.35, 0.35, 0.4, 1.0]},
+  "sun": {
+    "direction": [
+      0.45,
+      0.35,
+      -0.82
+    ],
+    "color": [
+      1.0,
+      0.95,
+      0.85,
+      1.0
+    ],
+    "ambient": [
+      0.42,
+      0.44,
+      0.5,
+      1.0
+    ]
+  },
   "sky": {
-    "textures": ["sky_fr", "sky_rt", "sky_bk", "sky_lf", "sky_up", "sky_dn"],
-    "visibledistance": 600,
-    "fogcolor": [0.55, 0.65, 0.8],
-    "solidcolor": [0.45, 0.62, 0.9]
+    "textures": [
+      "sky_fr",
+      "sky_rt",
+      "sky_bk",
+      "sky_lf",
+      "sky_up",
+      "sky_dn"
+    ],
+    "visibledistance": 700,
+    "fogcolor": [
+      0.62,
+      0.776,
+      0.925
+    ],
+    "solidcolor": [
+      0.243,
+      0.439,
+      0.808
+    ]
   },
   "objects": [
-    {"name": "Signpost", "position": [6, 14, 18], "scale": [1, 1, 4]},
-    {"name": "Crate", "position": [-6, 14, 18], "rotation": [0, 0, 1, 0.6], "scale": [3, 3, 3]},
-    {"name": "Tower", "position": [0, 30, 21], "scale": [4, 4, 12]}
+    {
+      "name": "HouseNW",
+      "shape": "house.3ds",
+      "position": [
+        -14,
+        14,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        1,
+        0.12
+      ],
+      "ground": true
+    },
+    {
+      "name": "HouseNE",
+      "shape": "house.3ds",
+      "position": [
+        14,
+        15,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        1,
+        -0.1
+      ],
+      "ground": true
+    },
+    {
+      "name": "HouseW",
+      "shape": "house.3ds",
+      "position": [
+        -24,
+        -2,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        1,
+        -1.5708
+      ],
+      "ground": true
+    },
+    {
+      "name": "Tower",
+      "shape": "tower.3ds",
+      "position": [
+        28,
+        16,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "Signpost",
+      "shape": "signpost.3ds",
+      "position": [
+        5,
+        -28,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        1,
+        0.5
+      ],
+      "ground": true
+    },
+    {
+      "name": "LanternA",
+      "shape": "lantern.3ds",
+      "position": [
+        -4,
+        -14,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "LanternB",
+      "shape": "lantern.3ds",
+      "position": [
+        6,
+        -6,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "LanternC",
+      "shape": "lantern.3ds",
+      "position": [
+        -6,
+        4,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "CrateA",
+      "shape": "crate.3ds",
+      "position": [
+        -8.6,
+        12.5,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        1,
+        0.3
+      ],
+      "ground": true
+    },
+    {
+      "name": "CrateB",
+      "shape": "crate.3ds",
+      "position": [
+        -8.2,
+        13.8,
+        1.0
+      ],
+      "rotation": [
+        0,
+        0,
+        1,
+        0.9
+      ],
+      "ground": true
+    },
+    {
+      "name": "CrateC",
+      "shape": "crate.3ds",
+      "position": [
+        19.5,
+        10,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "WallA",
+      "shape": "wall.3ds",
+      "position": [
+        -4,
+        26,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "WallB",
+      "shape": "wall.3ds",
+      "position": [
+        4,
+        26,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "TreeA",
+      "shape": "tree.3ds",
+      "position": [
+        -34,
+        14,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "TreeB",
+      "shape": "tree.3ds",
+      "position": [
+        -24,
+        30,
+        0
+      ],
+      "scale": [
+        1.3,
+        1.3,
+        1.3
+      ],
+      "ground": true
+    },
+    {
+      "name": "TreeC",
+      "shape": "tree.3ds",
+      "position": [
+        24,
+        -26,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "TreeD",
+      "shape": "tree.3ds",
+      "position": [
+        -18,
+        -30,
+        0
+      ],
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ],
+      "ground": true
+    },
+    {
+      "name": "TreeE",
+      "shape": "tree.3ds",
+      "position": [
+        42,
+        2,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "name": "HouseE",
+      "shape": "house.3ds",
+      "position": [
+        25,
+        -6,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        1,
+        1.5708
+      ],
+      "ground": true
+    },
+    {
+      "name": "TreeF",
+      "shape": "tree.3ds",
+      "position": [
+        -12,
+        -26,
+        0
+      ],
+      "scale": [
+        0.9,
+        0.9,
+        0.9
+      ],
+      "ground": true
+    }
   ],
-  "spawn": [0, 0, 18],
-  "camera": [0, -6, 3]
+  "spawn": [
+    0,
+    -44,
+    1
+  ],
+  "groundspawn": true,
+  "camera": [
+    0,
+    -6,
+    3
+  ],
+  "playershape": "figure.3ds"
 }

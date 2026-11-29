@@ -44,3 +44,23 @@ def load_for_server(server: Any) -> Optional[Any]:
         return None
     logger.info("3D world loaded from %s (%d objects)", path, len(definition.scene.objects))
     return World3D(server, definition)
+
+
+MAX_LISTED_MISSING = 10
+
+
+def warn_missing_assets(server: Any, scene: Any) -> None:
+    """One warning when the world names shapes or textures no public folder can serve (a server
+    directory without its own ``assets3d/``), with the command that generates them."""
+    filesystem = getattr(server, "filesystem", None)
+    if filesystem is None:
+        return
+    missing = filesystem.missing_3d_files(scene)
+    if not missing:
+        return
+    shown = ", ".join(missing[:MAX_LISTED_MISSING])
+    if len(missing) > MAX_LISTED_MISSING:
+        shown += ", ... (%d more)" % (len(missing) - MAX_LISTED_MISSING)
+    logger.warning("enable3d: %d file(s) the 3D world names cannot be served: %s. To create them run: "
+                   "python -m pygserver.world3d.tools gen-assets %s",
+                   len(missing), shown, filesystem.base_path / filesystem.ASSETS_3D_DIR)

@@ -276,6 +276,8 @@ class GameServer:
             self.world3d = await loop.run_in_executor(None, load_for_server, self)
             # Bind UDP before the list server registers the "3 " entry.
             if self.world3d is not None:
+                from .world3d import warn_missing_assets
+                warn_missing_assets(self, self.world3d.definition.scene)
                 await self._start_endpoint3d()
 
         # List server client

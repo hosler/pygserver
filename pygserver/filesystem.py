@@ -197,6 +197,8 @@ class FileSystem:
     # Image types a 3D client's bare texture stem may name, in the order tried.
     ASSET_3D_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tga', '.dds')
     HEIGHTS_INFO = 'heights.info'
+    # Public only while the 3D side runs: see public_dirs.
+    ASSETS_3D_DIR = 'assets3d'
 
     async def _send_3d_file(self, player: 'Player', filename: str, world3d) -> bool:
         """The 3D client's requests the 2D path cannot answer: `heights.info`
@@ -214,6 +216,23 @@ class FileSystem:
         self.remember_sent_file(player, filename)
         await self.send_resolved_file(player, filename, path)
         return True
+
+    def missing_3d_files(self, scene) -> List[str]:
+        """Names the 3D world uses (object and player shapes, terrain material textures, sky
+        textures) that the public folders cannot answer, in first-use order."""
+        shapes = [o.shape for o in scene.objects] + [scene.player_shape]
+        textures = list(scene.terrain.material_names) if scene.terrain is not None else []
+        textures += [t for t in scene.sky.textures.split(',')]
+        missing: List[str] = []
+        for name in shapes:
+            if not name or name in missing:
+                continue
+            if self._lookup_public(name) is None and not (self._maybe_rescan() and self._lookup_public(name)):
+                missing.append(name)
+        for stem in textures:
+            if stem and stem not in missing and self.find_3d_asset(stem) is None:
+                missing.append(stem)
+        return missing
 
     def find_3d_asset(self, stem: str) -> Optional[Path]:
         """A texture named by its bare stem: `<stem><ext>` for the image
@@ -1047,7 +1066,8 @@ class FileSystem:
         """Drop the public index when nofoldersconfig/sharefolder changed
         since it was built (RC_SERVEROPTIONSSET sets them on the live config,
         rc.py _apply_server_options)."""
-        current = (self._nofoldersconfig(), self._sharefolder_option())
+        current = (self._nofoldersconfig(), self._sharefolder_option(),
+                   active_world3d(self.server) is not None)
         if current != self._folder_options:
             if self._folder_options is not None:
                 self.invalidate_folders_config()
@@ -1106,6 +1126,12 @@ class FileSystem:
                 continue
             root = self.base_path / name
             if root.is_dir():
+                roots.append(root)
+        if active_world3d(self.server) is not None:
+            # Our 3D extension: the generated textures and shapes of the example world live
+            # here, public only while the 3D side runs (a 2D-only server never serves them).
+            root = self.base_path / self.ASSETS_3D_DIR
+            if root.is_dir() and root not in roots:
                 roots.append(root)
         roots += [root for root in self.share_dirs() if root not in roots]
         return roots

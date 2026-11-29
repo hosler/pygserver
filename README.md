@@ -311,6 +311,62 @@ world3dfile = config/world3d.json   # default; must stay inside the server folde
 
 With `enable3d` off, the server sends the same bytes as before.
 
+#### The example world and the build tools
+
+`config/world3d.json` is a small village on generated hills: a flattened green
+with a stone plaza, dirt paths, three houses, a tower, trees, lanterns, crates, a
+signpost and low walls, a figure for every linked player (`playershape`) and a
+spawn that looks down the main path. Its textures and shapes are original,
+generated files in `assets3d/` (PNG textures, `.3ds` shapes, a sky set). The
+folder is public only while `enable3d` is on; a 2D-only server never serves it.
+Regenerate it with `python -m pygserver.world3d.tools gen-assets assets3d`: the
+same seed gives the same files (`world3d/assets_gen.py`, standard library only).
+
+A new server directory needs `enable3d = true`, `config/world3d.json` and its own
+`assets3d/` folder; there is no fallback to another directory. Without the folder
+every shape and texture request fails, and the server logs one start-up warning
+listing the missing names and the command that creates them:
+`python -m pygserver.world3d.tools gen-assets <server dir>/assets3d`.
+
+Terrain materials: the client draws one texture per square. A generated terrain
+takes its materials by height bands unless the world file gives
+`terrain.assign` (a heightmap may use it too; it excludes a hand-made
+`materialmap`):
+
+```json
+"assign": {"default": "grass", "seed": 4,
+           "rules": [{"material": "sand", "maxheight": 0},
+                     {"material": "rock", "minslope": 0.36},
+                     {"material": "dirt", "noise": {"scale": 14, "min": 0.93}}],
+           "paths": [{"material": "dirt", "width": 4, "points": [[0, -90], [0, 6]]}]}
+```
+
+The first matching rule wins (`minheight`/`maxheight` in metres, `minslope`/
+`maxslope` as rise over run, `noise` for blobs from a seeded noise); `paths` are
+painted last. `terrain.flatten` eases the ground to a level inside a radius (a
+village green). An object with `"ground": true` sits `position[2]` metres above
+the terrain, and the world's `"groundspawn": true` does the same for `spawn`.
+The format is documented at the top of `pygserver/world3d/config3d.py`. Put the
+first texture in `materials` as the ground you want near the camera: the real
+client paints its near field with it.
+
+Tools (`python -m pygserver.world3d.tools ...`):
+
+- `gen-assets DIR` writes the generated textures and shapes.
+- `heightmap-from-image IMAGE --out FILE [--low M --high M] [--merge WORLD]`: an
+  8-bit greyscale or RGB PNG (not interlaced, at most 4 million pixels) to the
+  `heightmap` a world file takes, resampled to 256 x 256.
+- `validate WORLD.json [--root DIR] [--strict]` loads the world as the server
+  does and prints its size, heights, materials, objects and every named shape or
+  texture the served folders lack (shapes' own texture names included).
+- `convert-world THIRDPARTY.txt --out WORLD.json` converts a line based
+  third-party world file: `object`, `sun`, `sky`, `skyoptions` (colour),
+  `playershape`, `spawn` and `camera` carry over; terrain folders, water,
+  ground cover, portals, weapons and unknown lines are listed as dropped.
+
+The server also sends the terrain's material names on the text channel
+(`setmaterials`), which the Python 3D client needs to texture the ground.
+
 ## GS2 clientside scripting
 
 Weapons in `weapons/weapon<name>.txt` (GRAWP001 format) and script classes in

@@ -158,9 +158,10 @@ def test_example_world_in_the_server_template_loads():
     assert path is not None
     d = load_world3d(path)
     assert d.scene.terrain is not None and d.scene.sun is not None and d.scene.sky is not None
-    assert [o.name for o in d.scene.objects] == ["Signpost", "Crate", "Tower"]
-    assert all(not o.shape for o in d.scene.objects)
-    assert d.heights_info == b"sand\ngrass\nrock\n"
+    names = [o.name for o in d.scene.objects]
+    assert len(names) >= 12 and {"Tower", "Signpost", "CrateA"} <= set(names) and len(set(names)) == len(names)
+    assert all(o.shape for o in d.scene.objects) and d.scene.player_shape == "figure.3ds"
+    assert d.heights_info == b"grass\nsand\nrock\ndirt\nstone\n"
     assert len(d.scene.terrain.compile().chunks) == 256
 
 
@@ -650,6 +651,22 @@ async def test_text_channel_maps_onto_the_tcp_handlers_of_the_same_player():
     from reborn_protocol.link3d import TextChannelMessage
     texts = [e.message for e in pump.events[A1] if isinstance(e, TextChannelMessage)]
     assert [(m.s2, m.s3) for m in texts] == [("addweapon", "Bow")]
+
+
+async def test_a_world_with_terrain_sends_its_material_names_on_the_text_channel():
+    from reborn_protocol.link3d import TextChannelMessage
+    spec = dict(FLAT_WORLD, terrain={"generator": {"type": "hills", "seed": 3}, "squaresize": 4,
+                                     "materials": ["grass", "sand", "rock"]})
+    for definition, expected in ((parse_world3d(json.dumps(spec)), [("setmaterials", b"grass,sand,rock")]),
+                                 (None, [])):
+        clock, server, world, ep, tr = make_world(definition)
+        pump = Pump(clock, ep, tr)
+        server.login(world, 2, "alice")
+        pump.add(A1, "alice")
+        await pump.run(20, until=lambda: _ready(pump, A1))
+        await pump.run(1.0)
+        texts = [e.message for e in pump.events[A1] if isinstance(e, TextChannelMessage)]
+        assert [(m.s2, m.data) for m in texts] == expected
 
 
 async def test_text_channel_refuses_other_types_and_floods():

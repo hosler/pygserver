@@ -217,6 +217,11 @@ class World3D:
                             nickname=str(getattr(player, "nickname", "") or ""),
                             chat=str(getattr(player, "chat", "") or ""), move_budget_at=now)
         session.tcp_chat = session.chat
+        terrain = self.scene.terrain
+        if terrain is not None and terrain.material_names:
+            # The terrain's texture names as a comma list on the text channel (link-spec 2.8,
+            # terrain-512.md:188-196): the client asks for each by bare name over TCP.
+            link.send_text("", "setmaterials", "", ",".join(terrain.material_names))
         session.axis, session.angle = tuple(link.player.axis), link.player.angle
         # The next service builds its object and its view; the others pick it up on their next
         # view refresh (at most RELAY_INTERVAL_S away).
