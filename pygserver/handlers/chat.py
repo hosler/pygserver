@@ -176,7 +176,14 @@ class CommunicationHandlers:
         x = reader.read_gchar() / 2.0
         y = reader.read_gchar() / 2.0
         action = reader.remaining().decode('latin-1', errors='replace')
+        await self._dispatch_trigger_action(x, y, action, data)
 
+    async def _dispatch_trigger_action(self, x: float, y: float, action: str,
+                                       data: bytes = b'', relay: bool = True):
+        """The body of PLI_TRIGGERACTION after the packet is read. The 3D text
+        channel (world3d/textchannel.py) calls it with ``relay=False`` so a
+        link's trigger takes the same checks and serverside dispatch as a TCP
+        one but is not shown to the other players of the level."""
         logger.debug(f"Trigger action at ({x}, {y}): {action}")
 
         if await dispatch_trigger_command(self.server, self, action):
@@ -198,9 +205,9 @@ class CommunicationHandlers:
         # the default; excludes the sender).
         # PlayerClientPackets.cpp:1310: `sendplayertriggers = false` keeps the
         # relay off; NPC events below still run.
-        relay = getattr(getattr(self.server, 'config', None),
-                        'sendplayertriggers', True) is not False
-        if self.level and not handled and relay:
+        config_relay = getattr(getattr(self.server, 'config', None),
+                               'sendplayertriggers', True) is not False
+        if relay and self.level and not handled and config_relay:
             # :1325: the client's bytes behind its id, unchanged.
             packet = build_relay(PLO.TRIGGERACTION, data, self.id)
             await self.server.broadcast_to_level(self.level.name, packet, exclude={self.id})

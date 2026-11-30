@@ -1099,6 +1099,13 @@ class RCManager:
                 target.weapons = list(kept)
         return added, removed
 
+    def _mirror_flag(self, player: Any, name: str, value: Any) -> None:
+        """The same flag change on the player's 3D link, when it has one."""
+        from .world3d import active_world3d
+        world3d = active_world3d(self.server)
+        if world3d is not None:
+            world3d.mirror_flag(player, name, value)
+
     async def _push_rc_changes(self, player: Any, changes: Dict[str, Any],
                                flag_sync: tuple, added: List[str],
                                removed: List[str], sent_weapons: List[str]):
@@ -1136,9 +1143,11 @@ class RCManager:
         for name in before:
             if name not in after:
                 await player.send_raw(build_flag_del(name))
+                self._mirror_flag(player, name, None)
         for name, value in after.items():
             if before.get(name) != value:
                 await player.send_raw(build_flag_set(name, value if value else True))
+                self._mirror_flag(player, name, value if value else True)
 
         for name in removed:
             await player.send_raw(build_npc_weapon_del(name))

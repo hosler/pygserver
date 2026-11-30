@@ -15,14 +15,22 @@ class TokenBucket:
         self.tokens = float(burst)
         self.last: Optional[float] = None
 
-    def take(self, now: float, n: float = 1.0) -> bool:
-        """Spend ``n`` tokens if there are that many; a clock going backwards adds none."""
+    def has(self, now: float, n: float = 1.0) -> bool:
+        """Refill to ``now`` and say whether ``n`` tokens are there, spending none."""
         if self.last is None:
             self.last = now
         elif now > self.last:
             self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
             self.last = now
-        if self.tokens >= n:
+        return self.tokens >= n
+
+    def spend(self, n: float) -> None:
+        """Take ``n`` tokens (after ``has`` said yes)."""
+        self.tokens = max(0.0, self.tokens - n)
+
+    def take(self, now: float, n: float = 1.0) -> bool:
+        """Spend ``n`` tokens if there are that many; a clock going backwards adds none."""
+        if self.has(now, n):
             self.tokens -= n
             return True
         return False

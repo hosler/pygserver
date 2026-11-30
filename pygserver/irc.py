@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 from .protocol.constants import PLO, PLPROP
 from .protocol.packets import PacketBuilder, build_other_player_props
 from .rc import RCManager
+from .world3d import active_world3d
 
 logger = logging.getLogger(__name__)
 
@@ -166,8 +167,8 @@ class IrcManager:
         if texttype == "lister" and option in ("simplelist", "simpleserverlist"):
             await self._send_simple_server_list(player, weapon)
         else:
-            logger.debug(f"[irc] requesttext unhandled from "
-                         f"{player.account_name}: {text!r}")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("[irc] requesttext unhandled from %s: %r", player.account_name, text[:200])
 
     async def handle_send_text(self, player, text: str):
         """PLI_SENDTEXT: commands (PlayerRequestText.cpp msgPLI_SENDTEXT)."""
@@ -176,8 +177,11 @@ class IrcManager:
         option = fields[2] if len(fields) > 2 else ""
 
         if texttype != "irc":
-            logger.debug(f"[irc] sendtext unhandled from "
-                         f"{player.account_name}: {text!r}")
+            # A text op nothing here serves (a script's own `sendtext`, e.g. a 3D weapon's
+            # state reports about ten times a second): dropped without a log line per packet
+            # unless debug logging is on.
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("[irc] sendtext unhandled from %s: %r", player.account_name, text[:200])
             return
 
         if option == "login":
@@ -262,8 +266,7 @@ class IrcManager:
         # join implies roster interest even if the login op was never sent
         self.sessions.add(player.id)
 
-        await player.send_raw(build_server_text_tokens(
-            [self._weapon_for(player), "irc", "join", channel.name]))
+        await self._send_text(player, [self._weapon_for(player), "irc", "join", channel.name])
         await self._push_channel_update(channel)
         await self._push_member_add(player, channel)
 
@@ -274,8 +277,7 @@ class IrcManager:
         member_pseudo = channel.members.pop(player.id)
         self._external_index.pop(member_pseudo, None)
 
-        await player.send_raw(build_server_text_tokens(
-            [self._weapon_for(player), "irc", "part", channel.name]))
+        await self._send_text(player, [self._weapon_for(player), "irc", "part", channel.name])
         await self._push_member_remove(member_pseudo)
 
         if not channel.members and channel.key != self.DEFAULT_CHANNEL.lower():
@@ -298,9 +300,8 @@ class IrcManager:
         for member_id in list(channel.members):
             member = self.server.get_player(member_id)
             if member:
-                await member.send_raw(build_server_text_tokens(
-                    [self._weapon_for(member), "irc", "privmsg",
-                     player.account_name, channel.name, message]))
+                await self._send_text(member, [self._weapon_for(member), "irc", "privmsg",
+                                               player.account_name, channel.name, message])
 
     async def route_external_pm(self, sender, target_id: int,
                                 message: str) -> bool:
@@ -360,12 +361,19 @@ class IrcManager:
         count = str(self.server.get_player_count()
                     if hasattr(self.server, 'get_player_count') else 0)
         entry = gtokenize([name, "U " + name, count])
-        await player.send_raw(build_server_text_tokens(
-            [weapon, "lister", "simpleserverlist", entry]))
+        await self._send_text(player, [weapon, "lister", "simpleserverlist", entry])
 
     # =========================================================================
     # Pseudo-player packets
     # =========================================================================
+
+    async def _send_text(self, player, fields: Sequence[str]) -> None:
+        """PLO_SERVERTEXT to ``player``; a player with a 3D link also gets it there, addressed
+        to the weapon (world3d/textchannel.py)."""
+        await player.send_raw(build_server_text_tokens(fields))
+        world3d = active_world3d(self.server)
+        if world3d is not None:
+            world3d.mirror_server_text(player, list(fields))
 
     def _weapon_for(self, player) -> str:
         """Receiver-dependent weapon field rewrite (ServerList.cpp:947)."""

@@ -455,5 +455,8 @@
     -6,
     3
   ],
-  "playershape": "figure.3ds"
+  "playershape": "figure.3ds",
+  "weapons3d": [
+    "DayNight3D"
+  ]
 }

@@ -699,6 +699,10 @@ class GameServer:
         if self.flag_is_public(name):
             packet = build_flag_del(name) if deleted else build_flag_set(name, value)
             await self.broadcast_to_all(packet)
+            world3d = active_world3d(self)
+            if world3d is not None:
+                # Every 3D link gets the same flag on its text channel (world3d/textchannel.py).
+                world3d.mirror_server_flag(name, None if deleted else (True if value is True else value))
 
     async def handle_trigger_action(self, player: Player, x: float, y: float, action: str,
                                     from_script: bool = False):

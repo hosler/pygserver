@@ -31,8 +31,9 @@ import math
 import secrets
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from reborn_protocol.link3d import oob
 from reborn_protocol.link3d.objects import section_bit
@@ -107,6 +108,10 @@ class Session3D:
     tcp_chat: str = ""
     version: int = 0
     weapons_sent: Set[str] = field(default_factory=set)
+    #: Weapons (lower-case names) waiting for the link's byte budget, and what was sent (textchannel.py).
+    weapon_queue: Deque[str] = field(default_factory=deque)
+    weapons_pushed: bool = False
+    weapon_retry_since: Optional[float] = None
     text_bucket: TokenBucket = field(default_factory=lambda: TokenBucket(5.0, 10.0))
     rx_bucket: TokenBucket = field(default_factory=lambda: TokenBucket(LINK_DATAGRAM_RATE, LINK_DATAGRAM_BURST))
     #: This link's own challenge requests (21-byte replies): 1/s, burst 2, shared with nothing.
@@ -277,6 +282,7 @@ class World3D:
                 if session.link.state is ServerLinkState.CLOSED:
                     self.detach(session, "closed")
                     continue
+                self.text.pump(session, now)
                 self._pull_tcp_state(session)
             except Exception:
                 self.stats.link_errors += 1
@@ -304,8 +310,35 @@ class World3D:
             self.stats.commands_ignored += 1
         elif isinstance(ev, LinkClosed):
             self.detach(session, ev.reason)
-        elif isinstance(ev, (MissionProgress, TerrainRequested)):
+        elif isinstance(ev, MissionProgress):
+            if ev.step == "control_delivered":
+                self.text.push_weapons(session)      # after the control object, once per link
             logger.debug("3D link %s: %s", session.player.account_name, ev)
+        elif isinstance(ev, TerrainRequested):
+            logger.debug("3D link %s: %s", session.player.account_name, ev)
+
+    # -- server to client text: flags and weapon-addressed text ----------------------------
+
+    def mirror_flag(self, player: "Player", name: str, value: Any) -> None:
+        """The server sent ``player`` a flag set (``value``; ``True`` is a bare flag) or unset
+        (``None``): the same on the player's 3D link, if it has one."""
+        session = self.sessions.get(getattr(player, "id", None))
+        if session is not None and session.player is player:
+            self.text.send_flag(session, name, value)
+
+    def mirror_server_flag(self, name: str, value: Any) -> None:
+        """A server flag went to every player: each link gets it as ``serverr.`` (``server.`` is
+        blanked by a 5.12 client's reads)."""
+        readable = self.text.readable_name(name)
+        for session in list(self.sessions.values()):
+            self.text.send_flag(session, readable, value)
+
+    def mirror_server_text(self, player: "Player", fields: List[str]) -> None:
+        """The server sent ``player`` text for a weapon (PLO_SERVERTEXT fields): a weapon-addressed
+        message on the player's link."""
+        session = self.sessions.get(getattr(player, "id", None))
+        if session is not None and session.player is player:
+            self.text.send_weapon_text(session, fields)
 
     def _on_move(self, session: Session3D, ev: ClientUpdate, now: float) -> None:
         d = self.definition

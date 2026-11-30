@@ -52,6 +52,7 @@ class FakePlayer:
         self.weapons = ["Bow"]
         self._handle_flag_set = AsyncMock()
         self._handle_trigger_action = AsyncMock()
+        self._dispatch_trigger_action = AsyncMock()
 
     def has_weapon(self, name):
         return name in self.weapons
@@ -633,24 +634,24 @@ async def test_tcp_logout_closes_the_link_with_a_disconnect():
 async def test_text_channel_maps_onto_the_tcp_handlers_of_the_same_player():
     clock, server, world, ep, pump, alice, bob = await _linked_pair()
     ca = pump.clients[A1]
-    for line in ("s quest=1", "t serverside,-Shop,buy,3", "w Bow", "w Bow", "w Sword", "x nothing",
+    for line in ("s quest=1", "t weapon,-Shop,buy,3", "w Bow", "w Bow", "w Sword", "x nothing",
                  "s", "zzzz"):
         ca.send_text_line(line)
-    await pump.run(3, until=lambda: alice._handle_trigger_action.await_count)
+    await pump.run(3, until=lambda: alice._dispatch_trigger_action.await_count)
     await pump.run(1)
     alice._handle_flag_set.assert_awaited_once_with(b"quest=1")
-    body = alice._handle_trigger_action.await_args.args[0]
-    from pygserver.protocol.packets import PacketReader
-    r = PacketReader(body)
-    assert r.read_unsigned_gint3() == 0 and r.read_gchar() == 60 and r.read_gchar() == 61
-    assert r.remaining() == b"serverside,-Shop,buy,3"
+    # The weapon kind reaches the serverside dispatch as the TCP action text, at the 2D position,
+    # without the relay to the level.
+    alice._dispatch_trigger_action.assert_awaited_once_with(30.0, 30.5, "serverside,-Shop,buy,3", relay=False)
+    alice._handle_trigger_action.assert_not_awaited()
     bob._handle_flag_set.assert_not_awaited()
-    bob._handle_trigger_action.assert_not_awaited()
-    assert world.text.stats.weapons == 1                     # Bow once; Sword is not owned
-    assert world.text.stats.unknown_lines == 3
+    bob._dispatch_trigger_action.assert_not_awaited()
+    # No weapons3d in this world: a `w` request is ignored (Bow or Sword).
+    assert world.text.stats.weapons == 0 and world.text.stats.weapon_requests_ignored == 3
+    assert world.text.stats.unknown_lines == 3 + 0           # x nothing, s, zzzz
     from reborn_protocol.link3d import TextChannelMessage
     texts = [e.message for e in pump.events[A1] if isinstance(e, TextChannelMessage)]
-    assert [(m.s2, m.s3) for m in texts] == [("addweapon", "Bow")]
+    assert texts == []
 
 
 async def test_a_world_with_terrain_sends_its_material_names_on_the_text_channel():

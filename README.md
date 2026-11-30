@@ -311,6 +311,19 @@ world3dfile = config/world3d.json   # default; must stay inside the server folde
 
 With `enable3d` off, the server sends the same bytes as before.
 
+3D weapons (`weapons3d` in the world file, example `weapons/weaponDayNight3D.txt`)
+are delivered over the 3D link only: a client holding a link gets them after
+its control object. They are never added to the account's weapons, never saved
+and never announced on TCP, so a plain 2D client of the same account never sees
+them. The weapon bytes sent are budgeted per account over a 10-minute window
+(1 MiB), so reconnecting does not send the whole set again.
+
+One-time cleanup, only if you ran an uncommitted build that granted 3D weapons
+at login: those accounts still list the weapon (for example `DayNight3D`) in
+`weapons` and may hold the flag `client.daynight3d` in their account JSON. Stop
+the server, delete those two entries by hand in `accounts/<name>.json`, and
+start it again. The server does not rewrite accounts for you.
+
 #### The example world and the build tools
 
 `config/world3d.json` is a small village on generated hills: a flattened green

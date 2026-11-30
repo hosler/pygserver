@@ -21,8 +21,16 @@ pygserver's own format (the reference server has no 3D side). One JSON object::
                    "rotation": [ax, ay, az, angle], "scale": [x, y, z]}],
       "spawn": [x, y, z],              "groundspawn": true is optional (z above the terrain)
       "camera": [dx, dy, dz],          optional offset of the follow camera
-      "playershape": ""                optional shape of every player's object
+      "playershape": "",               optional shape of every player's object
+      "weapons3d": ["DayNight3D"]      optional: weapons pushed over the 3D text channel
     }
+
+``weapons3d`` names weapons (as the server's weapon files name them) whose compiled GS2 code the
+server sends on a player's 3D link after the control object, once per link, and again when the
+client asks for one by name. Only weapons the player owns, only ones with GS2 bytecode. Names
+are checked as the text channel will send them (printable, no comma or ``=``, at most 64
+bytes); at most 64, no duplicates (case-insensitive). With ``enable3d`` on, every listed
+weapon is also given to a player at login.
 
 Grid square (i, j) is at world x = (i - 128) * squaresize, y = (j - 128) * squaresize, so the
 world is centred on the origin and a position in metres is the same in every list below.
@@ -68,6 +76,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from reborn_protocol.link3d.limits import (MAX_NAME_BYTES, MAX_SHAPE_BYTES, MAX_SQUARE_SIZE, MIN_SQUARE_SIZE)
+from reborn_protocol.link3d import textproto
 from reborn_protocol.link3d.scene import (Scene, SceneObject, SkySpec, SunSpec, TerrainSpec, validate_object,
                                           validate_scene)
 from reborn_protocol.link3d.terrain import GRID, TerrainBuildError
@@ -81,6 +90,7 @@ MAX_HEIGHT_M = 4095.0
 #: Object, spawn and camera coordinates stay inside this box (metres).
 MAX_POSITION_M = 1.0e5
 MAX_SCALE = 1.0e3
+MAX_WEAPONS3D = 64
 MAX_DEPTH = 32
 MAX_FLATTEN = 64
 MAX_RULES = 64
@@ -107,6 +117,7 @@ class World3DDef:
     min_z: float
     max_z: float
     mod_time: int                  # seconds, for the PLO_FILE of heights.info
+    weapons3d: Tuple[str, ...] = ()   # weapons pushed on the text channel (see the module doc)
 
 
 # -- primitive checks ----------------------------------------------------------------------
@@ -161,6 +172,23 @@ def _file_name(where: str, v: Any, limit: int, allow_empty: bool = True) -> str:
     if not _BARE.match(s) or ".." in s:
         raise World3DError("%s must be a bare file name" % where)
     return s
+
+
+def _weapons3d(v: Any) -> Tuple[str, ...]:
+    if not isinstance(v, list) or len(v) > MAX_WEAPONS3D:
+        raise World3DError("weapons3d must be a list of at most %d names" % MAX_WEAPONS3D)
+    seen = set()
+    for i, name in enumerate(v):
+        where = "weapons3d[%d]" % i
+        _text(where, name, MAX_NAME_BYTES)
+        try:
+            textproto.build_addweapon(name)       # the text channel's own name rule
+        except textproto.TextProtoError:
+            raise World3DError("%s is not a name the text channel can carry" % where) from None
+        if name.lower() in seen:
+            raise World3DError("%s repeats a weapon" % where)
+        seen.add(name.lower())
+    return tuple(v)
 
 
 def _bool(where: str, v: Any) -> bool:
@@ -490,7 +518,8 @@ def parse_world3d(text: str, mod_time: int = 0) -> World3DDef:
         raise
     except (ValueError, RecursionError) as exc:   # JSON syntax, too many digits, too deep
         raise World3DError("not valid JSON: %s" % str(exc)[:120]) from None
-    w = _obj("world", data, ("spawn",), ("terrain", "sun", "sky", "objects", "camera", "playershape", "groundspawn"))
+    w = _obj("world", data, ("spawn",), ("terrain", "sun", "sky", "objects", "camera", "playershape", "groundspawn",
+                                       "weapons3d"))
     terrain = None
     half, lo, hi = 1024.0, 0.0, 0.0
     if "terrain" in w:
@@ -517,7 +546,8 @@ def parse_world3d(text: str, mod_time: int = 0) -> World3DDef:
         heights_info = terrain.compile().heights_info if terrain is not None else b""
     except (ValueError, TerrainBuildError) as exc:
         raise World3DError(str(exc)[:200]) from None
-    return World3DDef(scene, heights_info, half, min_z, max_z, int(mod_time))
+    return World3DDef(scene, heights_info, half, min_z, max_z, int(mod_time),
+                      _weapons3d(w.get("weapons3d", [])))
 
 
 def load_world3d(path: Path) -> World3DDef:
