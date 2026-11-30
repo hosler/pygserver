@@ -2,19 +2,15 @@ GRAWP001
 REALNAME GuiDemo3D
 IMAGE
 SCRIPT
-// Serverside half (GS1): the client's button press arrives as the trigger "serverside,GuiDemo3D,press"
-// (3D text channel line `t weapon,GuiDemo3D,press`); the answer is the client flag guidemo_reply.
-if (actionserverside) {
-  setstring client.guidemo_reply,server heard #p(0);
-}
 //#CLIENTSIDE
 // Example 3D client script, listed under "weapons3d" in config/world3d.json. It never runs on the
 // server and is this project's own. On creation it builds a window with a title, one line of text and
 // one button, and draws one showtext line. Pressing the button sends triggerserver to this weapon; the
-// serverside half above answers by setting the client flag guidemo_reply, which a timer copies into the
-// text line. Control classes and property names (new GuiWindowCtrl / GuiTextCtrl / GuiButtonCtrl with
-// x, y, width, height, text and an onAction function, showgui) follow the example script
-// _GUI_SCRIPT in pyReborn/tests/unit/test_gs2_gui.py; named controls as in
+// server's Python half (pygserver/example_weapons.py) answers with a fixed string as a clientside trigger
+// action for this weapon, which arrives in onActionClientSide and is shown in the text line. Nothing is
+// stored in a flag or in the account. Control classes and property names (new GuiWindowCtrl / GuiTextCtrl /
+// GuiButtonCtrl with x, y, width, height, text and an onAction function, showgui) follow the example
+// script _GUI_SCRIPT in pyReborn/tests/unit/test_gs2_gui.py; named controls as in
 // pyReborn/tests/unit/test_gs2_gui_class_surfaces.py. No range tests are used.
 function onCreated() {
   new GuiWindowCtrl("guidemo_win") {
@@ -45,13 +41,9 @@ function onCreated() {
   }
   showgui("guidemo_win");
   showtext(901, 40, 200, "arial", "b", "GuiDemo3D loaded");
-  setTimer(0.25);
 }
 
-function onTimeout() {
-  if (client.guidemo_reply != "") {
-    guidemo_line.text = client.guidemo_reply;
-  }
-  setTimer(0.25);
+function onActionClientSide(text) {
+  guidemo_line.text = text;
 }
 SCRIPTEND

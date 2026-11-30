@@ -300,6 +300,18 @@ class TextChannel:
         else:
             self.stats.flags_mirror_refused += 1
 
+    def send_trigger(self, session: "Session3D", target: str, kind: str, action: str, params: str) -> None:
+        """One server trigger line (``t <target>,<kind>,<action>,<params>``) in an ``events`` message."""
+        try:
+            msg = textproto.build_server_events([textproto.ServerTriggerLine(target, kind, action, params)])
+        except textproto.TextProtoError:
+            self.stats.flags_mirror_refused += 1
+            return
+        if session.link.state is ServerLinkState.LINKED and session.link.send_message(msg):
+            self.stats.texts_mirrored += 1
+        else:
+            self.stats.flags_mirror_refused += 1
+
     def send_weapon_text(self, session: "Session3D", fields: List[str]) -> None:
         """Server text for a weapon (the ``weapon, type, option, lines...`` fields of PLO_SERVERTEXT)
         as a message with s1 set. The data is the remaining fields gtokenized, as the TCP packet

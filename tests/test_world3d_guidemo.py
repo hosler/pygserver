@@ -1,6 +1,8 @@
-"""The GuiDemo3D example weapon (weapons/weaponGuiDemo3D.txt): it compiles, the example world lists it,
-a button press arrives as a `t weapon,...` text line, reaches the weapon's serverside half through the
-real trigger handler, and the answering client flag comes back on the text channel."""
+"""The GuiDemo3D example weapon (weapons/weaponGuiDemo3D.txt): a pure GS2 clientside script that compiles,
+and the example world lists it. Its serverside half is Python (pygserver/example_weapons.py): a button
+press arrives as a `t weapon,...` text line, takes the real trigger handler, and the fixed answer goes to
+the player as a clientside trigger action over TCP and as a server trigger line on the 3D text channel,
+never as a flag, so the account keeps nothing."""
 import json
 import re
 from pathlib import Path
@@ -13,6 +15,7 @@ pytest.importorskip("reborn_protocol.link3d")
 from reborn_protocol.link3d import Link3D, TextChannelMessage, textproto  # noqa: E402
 
 from pygserver.config import ServerConfig  # noqa: E402
+from pygserver.protocol.constants import PLO  # noqa: E402
 from pygserver.gs2 import GS2ScriptManager  # noqa: E402
 from pygserver.npc import NPCManager  # noqa: E402
 from pygserver.server import GameServer  # noqa: E402
@@ -43,12 +46,13 @@ def _manager(tmp_path):
 def test_the_weapon_compiles_and_builds_the_window(tmp_path):
     server = _manager(tmp_path)
     weapon = server.gs2_manager.get_weapon("GuiDemo3D")
-    assert weapon is not None and weapon.server_runtime is not None
+    assert weapon is not None and weapon.server_runtime is None     # no serverside half in the file
+    assert weapon.source.lstrip().startswith("//#CLIENTSIDE")
     if not server.gs2_manager.compiler.available:
         pytest.skip("gs2test compiler binary not built")
     assert weapon.bytecode
     for word in (b"GuiWindowCtrl", b"GuiTextCtrl", b"GuiButtonCtrl", b"showtext", b"showgui", b"triggerserver",
-                 b"GuiDemo3D", b"guidemo_reply"):
+                 b"GuiDemo3D", b"onActionClientSide"):
         assert word in weapon.bytecode, word
     # no `in` range test anywhere in the client half (gs2-dialect note, avoid on a real 5.12 client)
     assert not re.search(r"\bin\s*[|<]", weapon.clientside)
@@ -79,12 +83,12 @@ class GuiPlayer(FakePlayer):
         return await self.server.handle_trigger_action(self, x, y, action)
 
 
-@pytest.mark.parametrize("line", ["t weapon,GuiDemo3D,press", "t gui,GuiDemo3D,press"])
-async def test_a_button_press_reaches_the_weapon_and_the_flag_comes_back(tmp_path, line):
+async def _press(tmp_path, line, listed=("GuiDemo3D",)):
+    """Log alice in over the link harness, send `line`, and return (player, 3D messages seen)."""
     server = _manager(tmp_path)
     clock = Clock()
     server.enable3d = True
-    d = parse_world3d(json.dumps(dict(FLAT_WORLD, weapons3d=["GuiDemo3D"])))
+    d = parse_world3d(json.dumps(dict(FLAT_WORLD, weapons3d=list(listed))))
     world = World3D(server, d, clock=clock)
     server.world3d = world
     ep = Endpoint3D(world, clock=clock, secret=SECRET)
@@ -101,11 +105,59 @@ async def test_a_button_press_reaches_the_weapon_and_the_flag_comes_back(tmp_pat
     pump.clients[A1].send_text_line(line)
     got = []
 
-    def flags():
+    def events():
         got[:] = [Link3D.parse_text_message(e) for e in pump.events[A1] if isinstance(e, TextChannelMessage)]
-        return [m for m in got if isinstance(m, textproto.FlagSetMsg) and m.name.endswith("guidemo_reply")]
+        return [m for m in got if isinstance(m, textproto.EventsMsg)]
 
-    await pump.run(5, until=flags)
+    await pump.run(5, until=events)
+    return alice, got
+
+
+def _tcp_actions(alice):
+    from .test_level_entry_cache import split_packets
+    out = []
+    for packet in alice.packets:
+        for packet_id, body in split_packets(packet):
+            if packet_id == PLO.TRIGGERACTION:
+                out.append(body[2 + 3 + 2:].decode("latin-1"))     # player id, npc id, x, y
+    return out
+
+
+def _trigger_lines(got):
+    return [line for m in got if isinstance(m, textproto.EventsMsg) for line in m.parsed.lines]
+
+
+@pytest.mark.parametrize("line", ["t weapon,GuiDemo3D,press", "t gui,GuiDemo3D,press"])
+async def test_a_button_press_is_answered_on_both_paths(tmp_path, line):
+    alice, got = await _press(tmp_path, line)
     assert alice.dispatched == [("serverside,GuiDemo3D,press", False)]       # no relay to level peers
-    assert flags() and flags()[0].value == "server heard press", got
-    assert alice.flags[next(k for k in alice.flags if k.endswith("guidemo_reply"))] == "server heard press"
+    # TCP: the clientside trigger action the 2D runtime hands to the weapon's onActionClientSide.
+    assert _tcp_actions(alice) == ["clientside,GuiDemo3D,server answered"]
+    # 3D text channel: the server trigger line for the same weapon.
+    assert _trigger_lines(got) == [textproto.ServerTriggerLine("GuiDemo3D", "weapon", "clientside",
+                                                               "server answered")], got
+
+
+async def test_guidemo_sets_no_flag_and_keeps_nothing_in_the_account(tmp_path):
+    from pygserver.account import Account
+    alice, got = await _press(tmp_path, "t weapon,GuiDemo3D,press")
+    assert not [m for m in got if isinstance(m, (textproto.FlagSetMsg, textproto.FlagUnsetMsg))
+                if "guidemo" in m.name]
+    assert alice.flags == {}
+    account = Account(account_name="alice")
+    account.flags = alice.flags.copy()
+    assert "guidemo" not in json.dumps(account.to_dict())
+
+
+async def test_guidemo_ignores_a_3000_character_parameter(tmp_path):
+    alice, got = await _press(tmp_path, "t weapon,GuiDemo3D," + "x" * 3000)
+    # Whether the text channel lets the line through or refuses it as too long, any answer is the
+    # fixed string and nothing is kept.
+    assert all(a == "clientside,GuiDemo3D,server answered" for a in _tcp_actions(alice))
+    assert all(l.params == "server answered" for l in _trigger_lines(got))
+    assert alice.flags == {}
+
+
+async def test_the_python_half_answers_only_when_the_world_lists_the_weapon(tmp_path):
+    alice, got = await _press(tmp_path, "t weapon,GuiDemo3D,press", listed=("DayNight3D",))
+    assert _tcp_actions(alice) == [] and _trigger_lines(got) == []

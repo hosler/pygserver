@@ -340,6 +340,13 @@ class World3D:
         if session is not None and session.player is player:
             self.text.send_weapon_text(session, fields)
 
+    def mirror_trigger(self, player: "Player", target: str, kind: str, action: str, params: str) -> None:
+        """A trigger the server sent ``player`` for a weapon (``kind`` ``weapon``): the same as a
+        server trigger line on the player's link."""
+        session = self.sessions.get(getattr(player, "id", None))
+        if session is not None and session.player is player:
+            self.text.send_trigger(session, target, kind, action, params)
+
     def _on_move(self, session: Session3D, ev: ClientUpdate, now: float) -> None:
         d = self.definition
         old = session.position

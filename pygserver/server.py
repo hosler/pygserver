@@ -740,6 +740,13 @@ class GameServer:
 
         logger.debug(f"Serverside trigger: {action_type} with params {params}")
 
+        if carrier == "serverside" and player is not None and action_type:
+            from .example_weapons import python_weapon_handler
+            handler = python_weapon_handler(self, action_type)
+            if handler is not None:
+                await handler(self, player, params)
+                return True
+
         if (carrier == "serverside" and player is not None and action_type
                 and self.gs2_manager is not None):
             weapon = self.gs2_manager.get_weapon(action_type)
