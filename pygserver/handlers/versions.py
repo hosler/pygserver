@@ -1,6 +1,7 @@
 """Version gates for game-client packet layouts."""
 
 from reborn_protocol.codec import Gen2Codec
+from reborn_protocol.constants import PLTYPE
 
 # gs2lib clientVersions[] (IUtil.cpp:51-135, at the pinned 9bc1a0fc) in
 # CLVER_* order (IUtil.h:150-218, then the NSVER_* rows). The row index is
@@ -107,3 +108,15 @@ def client_version(player):
         return version
     session = getattr(player, 'session', None)
     return 2.22 if isinstance(getattr(session, 'codec', None), Gen2Codec) else 6.037
+
+
+def is_original_client(player) -> bool:
+    """Whether the reference serves this connection with PlayerClientOriginal:
+    a type-0 (PLTYPE_CLIENT) login whose token resolves to CLVER_1_411 or
+    below (PlayerLogin.cpp:28-43, :85-90). CLVER_UNKNOWN (0) counts, as it
+    does there: `versionId <= CLVER_1_411` has no UNKNOWN exclusion. A
+    connection with no version id recorded (not a game-client login) is not."""
+    version = getattr(player, 'client_version_id', None)
+    return (getattr(player, 'connection_type', None) == PLTYPE.CLIENT
+            and isinstance(version, int) and not isinstance(version, bool)
+            and version <= CLVER_1_411)

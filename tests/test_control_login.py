@@ -204,9 +204,13 @@ def test_game_login_leads_with_serverlist_connected_then_reset_then_props(
     # Literal wire ids: 190 = PLO_SERVERLISTCONNECTED, 194 = PLO_RESETCLIENT.
     # PLO_SIGNATURE (25, Player.cpp:751-753) now leads every login frame.
     lead = [25, 190, 194] if connected else [25, 194]
+    # PlayerClient.cpp:522-529: after the reset (and any maps) the RPG window
+    # line (179, from 2.1), the start message (41) and the bare server text
+    # (82) precede the staff guilds; a modern client gets all three.
     first_kind, first = trace[0]
     assert first_kind == "login-frame"
-    assert first[:len(lead) + 3] == lead + [
+    assert first[:len(lead) + 6] == lead + [
+        PLO.RPGWINDOW, PLO.STARTMESSAGE, PLO.SERVERTEXT,
         PLO.STAFFGUILDS, PLO.STATUSLIST, PLO.PLAYERPROPS]
     ids = flat_ids(trace)
     assert ids.count(194) == 1

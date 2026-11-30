@@ -36,12 +36,14 @@ from .handlers.versions import (
     version_for_token,
     version_id,
 )
+from .server_message import rpg_window_text, server_message_for
 from .spar_rating import decay_deviation
 from .protocol.builders.world import map_option_text
 from .protocol.packets import (
     build_bigmap,
     build_minimap,
     build_clear_weapons,
+    build_empty_server_text,
     build_flag_set,
     build_has_npc_server,
     build_player_props,
@@ -49,6 +51,8 @@ from .protocol.packets import (
     build_signature,
     build_rc_chat,
     build_rc_max_upload_filesize,
+    build_rpg_window,
+    build_start_message,
     build_server_mode,
     build_staff_guilds,
     build_status_list,
@@ -365,6 +369,15 @@ class LoginService:
                         getattr(player.server.config, option, ''))
                     if text is not None:
                         lead += build(text)
+            # PlayerClient.cpp:522-529: the greeting after the maps. The RPG
+            # window line is for clients from 2.1 (:522), the start message
+            # (config/servermessage.html) and the bare server text go to
+            # every client. See server_message.py.
+            if client_version(player) >= 2.1:
+                lead += build_rpg_window(rpg_window_text(
+                    getattr(player.server.config, 'name', '')))
+            lead += build_start_message(server_message_for(player.server))
+            lead += build_empty_server_text()
             # PlayerClient.cpp:524-536: stage 0 ends with the staff guilds,
             # then (from 2.1) the status labels, both ahead of the props.
             lead += self._staff_guilds_packet()

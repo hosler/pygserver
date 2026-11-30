@@ -18,9 +18,15 @@ from pygserver.protocol.packets import build_serverlist_connected
 
 from .test_server_options_1111 import login, make_server
 
-GOLDEN_CLIENT_LOGIN_LEAD = bytes.fromhex(
-    "39690ae20a4f0ad44f6e6c696e652c417761792c444e442c456174696e672c486964696e672c4e6f20504d732c5250"
-    "696e672c5370617272696e672c504b696e670a")
+# PlayerClient.cpp:522-529: after the reset, PLO_RPGWINDOW (211 = 179 + 32), PLO_STARTMESSAGE
+# (73, empty: no servermessage.html) and the bare PLO_SERVERTEXT (114), spelled out as bytes.
+GOLDEN_CLIENT_LOGIN_LEAD = (
+    bytes.fromhex("39690ae20a")
+    + b'\xd3"Welcome to pygserver.","OpenReborn2 pygserver programmed by the OpenReborn2 contributors."\n'
+    + b"\x49\n" + b"\x72\n"
+    + bytes.fromhex(
+        "4f0ad44f6e6c696e652c417761792c444e442c456174696e672c486964696e672c4e6f20504d732c5250"
+        "696e672c5370617272696e672c504b696e670a"))
 GOLDEN_REGISTRATION = [bytes.fromhex(h) for h in (
     "3e7079677365727665722d302e312e30",
     "37",

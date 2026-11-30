@@ -185,11 +185,13 @@ class Audience:
             players.extend(self.players_on_level(name, exclude))
         return players
 
-    def npcs_in_range_for_data(self, level_name: str) -> List:
+    def npcs_in_range_for_data(self, level_name: str,
+                               cell: Optional[Tuple[int, int]] = None) -> List:
         """Level::findNPCsInRangeForData (Level.cpp:3425-3477): the NPCs of
-        the 3x3 around `level_name`'s cell on a gmap, else the level's."""
+        the 3x3 around `level_name`'s cell (or around `cell`) on a gmap, else
+        the level's."""
         npcs = []
-        for name in self.levels_in_range_for_data(level_name):
+        for name in self.levels_in_range_for_data(level_name, cell):
             level = self.server.world.get_level(name)
             if level is not None:
                 npcs.extend(level.get_npcs())

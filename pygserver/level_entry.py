@@ -23,6 +23,27 @@ pygserver keeps one Level per gmap segment where the reference has one gmap
 Level with sub-levels, so "the same level" below means the same level or the
 same gmap, and a gmap hop moves the player between segment Levels without
 any leave or enter packets.
+
+Original clients (type-0 logins at 1.411 or below, `is_original_client`) get
+the reference's PlayerClientOriginal entry instead (PlayerClientOriginal.cpp):
+PLAYERWARP only, a board with no layers or heights, the level name only for
+the first level of the connection, links and signs always, no ghost icon, no
+Z prop and no second dynamic pass.
+
+On a gmap an original client is served as the reference does
+(`_warp_original_gmap`). PlayerClient::warp(name) turns a segment name into a
+position on the gmap level, and Original::warp then sends PLAYERWARP (never
+PLAYERWARP2) with the GMAP's name and a position local to the player's STORED
+map position, which it never updates, unlike PlayerClient::warp
+(PlayerClientOriginal.cpp:39-53 against PlayerClient.cpp:1291-1296). An
+original client never sends the map-position props, so that position stays
+(0, 0): entering segment (1, 1) at (30, 30) is tile (94, 94) of the gmap.
+enterLevel then serves the sub-level at the stored position (:63-86): its
+board, name, links, signs and chests, with the player on that segment's Level
+(its x and y are the gmap tile position). The NPCs are the 3x3 around the
+GLOBAL position (Level::findNPCsInRangeForData, Level.cpp:3425-3477), the
+active level naming the gmap (Level.cpp:1469-1472). A warp inside the gmap
+only sets X2 and Y2 (:41-44).
 """
 
 import logging
@@ -31,6 +52,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 from . import level_cache
 from .attachments import absolute_position, clear_attachment
+from .handlers.versions import client_version, is_original_client
 from .level import gmap_file_name
 from .link_sign_touch import level_data_has_links, level_data_has_signs
 from .protocol.constants import PLPROP
@@ -71,10 +93,22 @@ class LevelTransitions:
 
     # -- lookups ------------------------------------------------------------
 
-    def _gmap_info(self, level):
+    def _gmap_of(self, level):
+        """(gmap, cell x, cell y) of the level's segment, whoever the client."""
         if level is None:
             return None
         return self.server.world.get_gmap_for_level(level.name)
+
+    def _gmap_info(self, level):
+        if is_original_client(self):
+            # No map position is kept for a 1.x client, so none of the modern
+            # gmap handling applies to it (module docstring).
+            return None
+        return self._gmap_of(level)
+
+    # PlayerClientOriginal::m_firstLevel (PlayerClientOriginal.h:45): the level
+    # name goes out once per connection.
+    _original_name_sent = False
 
     def wire_level_name(self, level=None) -> str:
         """PlayerClient::getLevelName: the gmap on a gmap, else the level."""
@@ -160,7 +194,7 @@ class LevelTransitions:
                 success = True
         else:
             level = self.server.world.get_level(level_name)
-            if level is not None and self._gmap_info(level):
+            if level is not None and self._gmap_of(level):
                 # :79-87: a gmap segment's static data goes out first, then
                 # the gmap warp, whose entry sends it a second time.
                 await self.send_static_level_data(level, cached_time)
@@ -191,6 +225,9 @@ class LevelTransitions:
     async def _warp_to(self, level, x: float, y: float,
                        cached_time: Optional[int]):
         """PlayerClient::warp(level, ...) (PlayerClient.cpp:1229-1275)."""
+        if is_original_client(self) and self._gmap_of(level):
+            await self._warp_original_gmap(level, x, y, cached_time)
+            return
         if self._same_world(level):
             await self._set_position(level, x, y)
             return
@@ -202,6 +239,33 @@ class LevelTransitions:
         else:
             warp_packet = build_warp(x, y, level.name)
         await self._change_level(level, x, y, cached_time, warp_packet)
+
+    async def _warp_original_gmap(self, level, x: float, y: float,
+                                  cached_time: Optional[int]):
+        """PlayerClientOriginal::warp and enterLevel for a gmap segment
+        (PlayerClientOriginal.cpp:31-86; module docstring). (x, y) is local to
+        `level`; the stored map position is (0, 0)."""
+        gmap, cx, cy = self._gmap_of(level)
+        x, y = x + cx * 64, y + cy * 64
+        here = self._gmap_of(self.level)
+        if here is not None and here[0] is gmap:
+            # :39-44: `account.level == level->levelName`.
+            await self._set_position(self.level, x, y)
+            return
+        name = gmap.get_level_at(0, 0)
+        target = self.server.world.get_level(name) if name else None
+        warp_packet = build_warp(x, y, gmap_file_name(gmap))
+        if target is None:
+            # :64-70: no sub-level at the map position; the client is told
+            # the warp happened and then that it failed.
+            await self._release_carried_state()
+            old = self._detach()
+            await self.send_raw(warp_packet)
+            if old is not None:
+                await self._announce_leave(old)
+            await self.send_raw(build_warp_failed(gmap_file_name(gmap)))
+            return
+        await self._change_level(target, x, y, cached_time, warp_packet)
 
     async def _enter_level(self, level, x: float, y: float,
                            cached_time: Optional[int]):
@@ -332,11 +396,17 @@ class LevelTransitions:
         await self.send_static_level_data(level, cached_time)
         await self.send_dynamic_level_data(level)
 
-        # :1352-1357: the client ignores Z until its first level is in.
-        if not getattr(self, 'level_loaded', True):
-            await self.send_props({PLPROP.Z: int(self.z)})
+        if is_original_client(self):
+            # PlayerClientOriginal::enterLevel (PlayerClientOriginal.cpp:
+            # 83-125): one dynamic pass, no Z prop, the sparring rule and the
+            # location updates inline after it.
+            await self._announce_entry(level)
+        else:
+            # :1352-1357: the client ignores Z until its first level is in.
+            if not getattr(self, 'level_loaded', True):
+                await self.send_props({PLPROP.Z: int(self.z)})
 
-        await self.enter_sub_level(level)
+            await self.enter_sub_level(level)
 
         npc_manager = getattr(self.server, 'npc_manager', None)
         if npc_manager is not None:
@@ -485,6 +555,12 @@ class LevelTransitions:
         dynamic data, the sparring-zone AP rule, then the location for every
         client (the minimap) and the roster entry for the control clients."""
         await self.send_dynamic_level_data(level)
+        await self._announce_entry(level)
+
+    async def _announce_entry(self, level) -> None:
+        """The tail of enterSubLevel (PlayerClient.cpp:1379-1408), which
+        PlayerClientOriginal::enterLevel repeats inline
+        (PlayerClientOriginal.cpp:99-125)."""
         # :1379-1385: 100 AP drops to 99 with the counter at 1 on entering a
         # sparring segment.
         if getattr(level, 'is_sparring_zone', False) and getattr(self, 'ap', 0) == 100:
@@ -525,6 +601,9 @@ class LevelTransitions:
         and signs with the board; chests always; the mod time; on a gmap the
         gmap's name and an empty board point the client back at the map
         (:1568-1572)."""
+        if is_original_client(self):
+            await self._send_static_original(level, cached_time)
+            return
         level_mod_time = level.mod_time
         loaded = getattr(self, 'level_loaded', True)
         if not loaded:
@@ -581,11 +660,13 @@ class LevelTransitions:
         PLO_SETACTIVELEVEL names an NPC's level when it changes from the last
         NPC's; with no carried NPC nothing names the player's level after
         (:1610-1613)."""
+        if is_original_client(self):
+            await self._send_dynamic_original(level)
+            return
         since = self.visited_levels.dynamic_at(level.name)
         board_changes = getattr(self.server, 'board_changes', None)
         if board_changes is not None:
             # Every change on every entry for v6 (Level.cpp:483-530).
-            from .handlers.versions import client_version
             packets = board_changes.join_packets(level, client_version(self))
             if packets:
                 await self.send_raw(b"".join(packets))
@@ -598,9 +679,16 @@ class LevelTransitions:
                 await baddy_manager.send_level_baddies(self, level)
         await self.send_raw(build_ghost_icon(False))
         await self._inform_if_level_leader()
+        await self._send_level_npcs(level, since)
+        await self._exchange_level_props(level)
 
+    async def _send_level_npcs(self, level, since: Optional[float],
+                               cell=None) -> None:
+        """Level::sendNPCsToPlayer, shared by both entry flavours. `cell` is
+        the map position the 3x3 is taken around when that is not the
+        level's own (an original client's global position)."""
         active = None
-        for npc in self.server.audience.npcs_in_range_for_data(level.name):
+        for npc in self.server.audience.npcs_in_range_for_data(level.name, cell):
             owner = npc.wire_level_name()
             if owner != active:
                 await self.send_raw(build_set_active_level(owner))
@@ -618,6 +706,7 @@ class LevelTransitions:
                 cutoff = seen
             await self._send_npc(npc, cutoff)
 
+    async def _exchange_level_props(self, level) -> None:
         # Exchange props with the players in sync range (:1642-1658): on a
         # gmap the syncdistancex/y box around the player, else the level.
         x, y = absolute_position(self)
@@ -625,6 +714,71 @@ class LevelTransitions:
                 level.name, x, y, exclude={self.id}):
             await self.send_raw(other.build_props_packet())
             await other.send_raw(self.build_props_packet())
+
+    async def _send_static_original(self, level, cached_time: Optional[int]):
+        """PlayerClientOriginal::sendStaticLevelData
+        (PlayerClientOriginal.cpp:128-181). A level left earlier in the
+        session gets only an empty board packet, the client "must" be sent
+        one (:139-145), and no chests or mod time. Otherwise: with no client
+        cache time, or one that differs from the level's (not "older" as on
+        the modern path), the board alone with no layers or heights, the
+        level name only the first time this connection gets a board, the
+        links and signs always, and the mod time; a matching cache time
+        sends an empty board. Chests follow either way (:178-179)."""
+        level_mod_time = level.mod_time
+        out = bytearray()
+        if self.visited_levels.visited(level.name):
+            out += build_level_board(b"")
+        else:
+            if cached_time is None or cached_time != level_mod_time:
+                out += raw_packet(
+                    build_board_packet_raw(level.get_base_board_packet()))
+                if not self._original_name_sent:
+                    out += build_level_name(level.name)
+                self._original_name_sent = True
+                for link in level.get_links():
+                    out += build_level_link(
+                        link['dest_level'], link['x'], link['y'],
+                        link['width'], link['height'],
+                        link['dest_x'], link['dest_y'])
+                for (sx, sy), text in level.get_signs().items():
+                    out += build_level_sign(sx, sy, text)
+                out += build_level_modtime(level_mod_time)
+            else:
+                out += build_level_board(b"")
+            item_manager = getattr(self.server, 'item_manager', None)
+            if item_manager is not None:
+                out += item_manager.chest_packets(self, level)
+        await self.send_raw(bytes(out))
+
+    async def _send_dynamic_original(self, level):
+        """PlayerClientOriginal::sendDynamicLevelData
+        (PlayerClientOriginal.cpp:184-249): board changes, horses and
+        baddies (gmap or not), ISLEADER for the level's leader (no gmap
+        test, no ghost icon), the NPCs from the static record of the level,
+        then the props exchange. The carried NPC is released on a level
+        change here as on the modern path."""
+        board_changes = getattr(self.server, 'board_changes', None)
+        if board_changes is not None:
+            packets = board_changes.join_packets(level, client_version(self))
+            if packets:
+                await self.send_raw(b"".join(packets))
+        horse_manager = getattr(self.server, 'horse_manager', None)
+        if horse_manager is not None:
+            await horse_manager.send_level_horses(self, level)
+        baddy_manager = getattr(self.server, 'baddy_manager', None)
+        if baddy_manager is not None:
+            await baddy_manager.send_level_baddies(self, level)
+        if level.is_player_leader(self):
+            await self.send_raw(build_is_leader())
+        cell = None
+        if self._gmap_of(level) is not None:
+            # findNPCsInRangeForData(getGlobalPosition()): the position is
+            # local to the stored map position (0, 0), so the cell is its own.
+            cell = (math.floor(self.x / 64), math.floor(self.y / 64))
+        await self._send_level_npcs(
+            level, self.visited_levels.static_at(level.name), cell)
+        await self._exchange_level_props(level)
 
     async def _send_npc(self, npc, since: Optional[float]):
         """Level::sendNPCToPlayer (Level.cpp:1466-1488): the props stamped at

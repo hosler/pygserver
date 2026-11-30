@@ -328,6 +328,22 @@ def build_server_text(key: str, value: str) -> bytes:
     return builder.build()
 
 
+def build_start_message(text: str) -> bytes:
+    """Build PLO_STARTMESSAGE: the raw server message text
+    (PlayerClient.cpp:526, text from Server::loadServerMessage)."""
+    builder = PacketBuilder().write_gchar(PLO.STARTMESSAGE)
+    builder.write_string(text)
+    builder.write_newline()
+    return builder.build()
+
+
+def build_empty_server_text() -> bytes:
+    """Build the bare PLO_SERVERTEXT of the login (PlayerClient.cpp:529)."""
+    builder = PacketBuilder().write_gchar(PLO.SERVERTEXT)
+    builder.write_newline()
+    return builder.build()
+
+
 def build_default_weapon(item_id: int) -> bytes:
     """Build PLO_DEFAULTWEAPON packet: one gchar LevelItemType id
     (GServer-v2 Weapon::registerWeaponWithPlayer)."""

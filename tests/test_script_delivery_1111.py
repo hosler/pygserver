@@ -370,7 +370,9 @@ def first_frame(servermode, client_type=5, account="player", staff=()):
 def test_normal_mode_sends_neither_176_nor_177():
     ids, _ = first_frame("normal")
     assert 176 not in ids and 177 not in ids
-    assert ids[:5] == [PLO.SIGNATURE, 194, PLO.STAFFGUILDS, PLO.STATUSLIST,
+    # PlayerClient.cpp:522-529: RPG window, start message, server text.
+    assert ids[:8] == [PLO.SIGNATURE, 194, PLO.RPGWINDOW, PLO.STARTMESSAGE,
+                       PLO.SERVERTEXT, PLO.STAFFGUILDS, PLO.STATUSLIST,
                        PLO.PLAYERPROPS]
 
 
@@ -379,7 +381,8 @@ def test_mode_packet_leads_the_game_login_and_is_exclusive(mode, packet_id):
     ids, all_ids = first_frame(mode)
     other = 176 if packet_id == 177 else 177
     # Player.cpp:751-759: the signature precedes the mode packet.
-    assert ids[:6] == [PLO.SIGNATURE, packet_id, 194, PLO.STAFFGUILDS,
+    assert ids[:9] == [PLO.SIGNATURE, packet_id, 194, PLO.RPGWINDOW,
+                       PLO.STARTMESSAGE, PLO.SERVERTEXT, PLO.STAFFGUILDS,
                        PLO.STATUSLIST, PLO.PLAYERPROPS]
     assert other not in all_ids and all_ids.count(packet_id) == 1
 
