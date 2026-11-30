@@ -223,6 +223,8 @@ class FileSystem:
         shapes = [o.shape for o in scene.objects] + [scene.player_shape]
         textures = list(scene.terrain.material_names) if scene.terrain is not None else []
         textures += [t for t in scene.sky.textures.split(',')]
+        for water in getattr(scene, 'waters', ()):
+            textures += [*water.textures, *water.submerge_textures]
         missing: List[str] = []
         for name in shapes:
             if not name or name in missing:

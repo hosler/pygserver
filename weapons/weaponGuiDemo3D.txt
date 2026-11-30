@@ -1,0 +1,57 @@
+GRAWP001
+REALNAME GuiDemo3D
+IMAGE
+SCRIPT
+// Serverside half (GS1): the client's button press arrives as the trigger "serverside,GuiDemo3D,press"
+// (3D text channel line `t weapon,GuiDemo3D,press`); the answer is the client flag guidemo_reply.
+if (actionserverside) {
+  setstring client.guidemo_reply,server heard #p(0);
+}
+//#CLIENTSIDE
+// Example 3D client script, listed under "weapons3d" in config/world3d.json. It never runs on the
+// server and is this project's own. On creation it builds a window with a title, one line of text and
+// one button, and draws one showtext line. Pressing the button sends triggerserver to this weapon; the
+// serverside half above answers by setting the client flag guidemo_reply, which a timer copies into the
+// text line. Control classes and property names (new GuiWindowCtrl / GuiTextCtrl / GuiButtonCtrl with
+// x, y, width, height, text and an onAction function, showgui) follow the example script
+// _GUI_SCRIPT in pyReborn/tests/unit/test_gs2_gui.py; named controls as in
+// pyReborn/tests/unit/test_gs2_gui_class_surfaces.py. No range tests are used.
+function onCreated() {
+  new GuiWindowCtrl("guidemo_win") {
+    x = 40;
+    y = 40;
+    width = 300;
+    height = 120;
+    text = "Pond notes";
+
+    new GuiTextCtrl("guidemo_line") {
+      x = 12;
+      y = 36;
+      width = 270;
+      height = 20;
+      text = "Press the button.";
+    }
+
+    new GuiButtonCtrl("guidemo_btn") {
+      x = 12;
+      y = 70;
+      width = 140;
+      height = 24;
+      text = "Ask the server";
+      onAction = function() {
+        triggerserver("weapon", "GuiDemo3D", "press");
+      };
+    }
+  }
+  showgui("guidemo_win");
+  showtext(901, 40, 200, "arial", "b", "GuiDemo3D loaded");
+  setTimer(0.25);
+}
+
+function onTimeout() {
+  if (client.guidemo_reply != "") {
+    guidemo_line.text = client.guidemo_reply;
+  }
+  setTimer(0.25);
+}
+SCRIPTEND

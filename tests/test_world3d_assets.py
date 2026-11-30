@@ -73,7 +73,7 @@ def test_every_png_is_square_and_terrain_textures_are_256():
         assert pixels(assets()[name + ".png"])[0] == 256
 
 
-@pytest.mark.parametrize("name", ["grass", "sand", "rock", "dirt", "wood", "stone", "roof", "leaves", "plaster"])
+@pytest.mark.parametrize("name", ["grass", "sand", "rock", "dirt", "wood", "stone", "roof", "leaves", "plaster", "water"])
 def test_textures_tile(name):
     w, h, pix = pixels(assets()[name + ".png"])
 

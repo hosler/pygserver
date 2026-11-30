@@ -457,6 +457,27 @@
   ],
   "playershape": "figure.3ds",
   "weapons3d": [
-    "DayNight3D"
+    "DayNight3D",
+    "GuiDemo3D"
+  ],
+  "water": [
+    {
+      "name": "Pond",
+      "center": [
+        -206,
+        -290
+      ],
+      "size": [
+        60,
+        52
+      ],
+      "surface": -7.5,
+      "depth": 6,
+      "textures": [
+        "water"
+      ],
+      "opacity": 0.65,
+      "wavemagnitude": 0.3
+    }
   ]
 }

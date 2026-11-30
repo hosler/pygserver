@@ -22,15 +22,29 @@ pygserver's own format (the reference server has no 3D side). One JSON object::
       "spawn": [x, y, z],              "groundspawn": true is optional (z above the terrain)
       "camera": [dx, dy, dz],          optional offset of the follow camera
       "playershape": "",               optional shape of every player's object
-      "weapons3d": ["DayNight3D"]      optional: weapons pushed over the 3D text channel
+      "weapons3d": ["DayNight3D"],     optional: weapons pushed over the 3D text channel
+      "water": [{"name": "Pond", "center": [x, y], "size": [sx, sy], "surface": z, "depth": 2,
+                 "textures": ["water"], "opacity": 0.6}]       optional, see below
     }
 
 ``weapons3d`` names weapons (as the server's weapon files name them) whose compiled GS2 code the
 server sends on a player's 3D link after the control object, once per link, and again when the
-client asks for one by name. Only weapons the player owns, only ones with GS2 bytecode. Names
+client asks for one by name. Only weapons listed here (in the running world) are sent, and only ones
+with GS2 bytecode; they go over the 3D link alone and are never account weapons. Names
 are checked as the text channel will send them (printable, no comma or ``=``, at most 64
-bytes); at most 64, no duplicates (case-insensitive). With ``enable3d`` on, every listed
-weapon is also given to a player at login.
+bytes); at most 64, no duplicates (case-insensitive).
+
+``water`` lists WaterBlocks (at most ``MAX_WATERS``). ``center`` and ``size`` are the block's
+footprint in metres (x, y; the block may overhang the terrain edge but must overlap it, and a
+world with no terrain keeps it inside the position box), ``surface`` the z of the water surface
+(inside the world's height band) and ``depth`` (default 2) the block's thickness below it.
+Optional: ``textures`` (up to five bare file names: surface, specular mask, env over, env under,
+shore; missing ones stay empty), ``submerge`` (up to two), ``liquidtype`` (0..255),
+``opacity``, ``wavemagnitude``, ``density``, ``viscosity``, ``envintensity``,
+``specularpower`` (numbers in -1e4..1e4), ``specular`` ([r, g, b, a], 0..255) and
+``ignoreterrain``. Names are unique. The wire layout rests on a static read of the reference
+engine reproduction and has not been seen by a real client (see
+``reborn_protocol.link3d.objects.write_water_block_update``).
 
 Grid square (i, j) is at world x = (i - 128) * squaresize, y = (j - 128) * squaresize, so the
 world is centred on the origin and a position in metres is the same in every list below.
@@ -77,8 +91,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from reborn_protocol.link3d.limits import (MAX_NAME_BYTES, MAX_SHAPE_BYTES, MAX_SQUARE_SIZE, MIN_SQUARE_SIZE)
 from reborn_protocol.link3d import textproto
-from reborn_protocol.link3d.scene import (Scene, SceneObject, SkySpec, SunSpec, TerrainSpec, validate_object,
-                                          validate_scene)
+from reborn_protocol.link3d.scene import (MAX_WATERS, Scene, SceneObject, SkySpec, SunSpec, TerrainSpec, WaterSpec,
+                                          validate_object, validate_scene, validate_water)
 from reborn_protocol.link3d.terrain import GRID, TerrainBuildError
 
 #: Largest world file read (an explicit 256 x 256 heightmap is well under 1 MiB of JSON).
@@ -91,6 +105,8 @@ MAX_HEIGHT_M = 4095.0
 MAX_POSITION_M = 1.0e5
 MAX_SCALE = 1.0e3
 MAX_WEAPONS3D = 64
+#: One water block's footprint, per axis (metres).
+MAX_WATER_SIZE_M = 4096.0
 MAX_DEPTH = 32
 MAX_FLATTEN = 64
 MAX_RULES = 64
@@ -506,6 +522,59 @@ def _objects(v: Any, terrain: Optional[TerrainSpec] = None) -> List[SceneObject]
     return out
 
 
+def _water(v: Any, terrain: Optional[TerrainSpec], half: float, min_z: float, max_z: float) -> List[WaterSpec]:
+    if not isinstance(v, list) or len(v) > MAX_WATERS:
+        raise World3DError("water must be a list of at most %d blocks" % MAX_WATERS)
+    out: List[WaterSpec] = []
+    names = set()
+    reach = half if terrain is not None else MAX_POSITION_M
+    for i, raw in enumerate(v):
+        where = "water %d" % i
+        o = _obj(where, raw, ("name", "center", "size", "surface"),
+                 ("depth", "textures", "submerge", "liquidtype", "opacity", "wavemagnitude", "density", "viscosity",
+                  "envintensity", "specularpower", "specular", "ignoreterrain"))
+        name = _text(where + " name", o["name"], MAX_NAME_BYTES)
+        if not name or name.lower() in names or not _BARE.match(name):
+            raise World3DError("%s name must be a unique, non-empty bare name" % where)
+        names.add(name.lower())
+        cx, cy = _vec(where + " center", o["center"], 2, -MAX_POSITION_M, MAX_POSITION_M)
+        sx, sy = _vec(where + " size", o["size"], 2, 0.5, MAX_WATER_SIZE_M)
+        if abs(cx) - sx / 2 > reach or abs(cy) - sy / 2 > reach:
+            raise World3DError("%s lies outside the terrain" % where)
+        surface = _num(where + " surface", o["surface"], min_z, max_z)
+        depth = _num(where + " depth", o.get("depth", 2.0), 0.1, 1000.0)
+
+        def names_of(key: str, limit: int) -> Tuple[str, ...]:
+            raw_names = o.get(key, [])
+            if not isinstance(raw_names, list) or len(raw_names) > limit:
+                raise World3DError("%s %s must be a list of at most %d names" % (where, key, limit))
+            got = [_file_name("%s %s" % (where, key), n, MAX_NAME_BYTES, allow_empty=False) for n in raw_names]
+            return tuple(got + [""] * (limit - len(got)))
+
+        kw: Dict[str, Any] = {}
+        for key, field_name in (("opacity", "opacity"), ("wavemagnitude", "wave_magnitude"), ("density", "density"),
+                                ("viscosity", "viscosity"), ("envintensity", "env_map_intensity"),
+                                ("specularpower", "specular_power")):
+            if key in o:
+                kw[field_name] = _num("%s %s" % (where, key), o[key], -1.0e4, 1.0e4)
+        if "liquidtype" in o:
+            kw["liquid_type"] = _int(where + " liquidtype", o["liquidtype"], 0, 255)
+        if "specular" in o:
+            if not isinstance(o["specular"], list) or len(o["specular"]) != 4:
+                raise World3DError("%s specular must be a list of 4 integers" % where)
+            kw["specular_color"] = tuple(_int("%s specular" % where, c, 0, 255) for c in o["specular"])
+        if "ignoreterrain" in o:
+            kw["ignore_terrain"] = _bool(where + " ignoreterrain", o["ignoreterrain"])
+        spec = WaterSpec.pond(("water", i), cx - sx / 2, cy - sy / 2, sx, sy, surface, depth, name=name,
+                              textures=names_of("textures", 5), submerge_textures=names_of("submerge", 2), **kw)
+        try:
+            validate_water(spec)
+        except ValueError as exc:
+            raise World3DError("%s: %s" % (where, exc)) from None
+        out.append(spec)
+    return out
+
+
 def _no_constants(name: str) -> Any:
     raise World3DError("non-finite number %s" % name)
 
@@ -519,7 +588,7 @@ def parse_world3d(text: str, mod_time: int = 0) -> World3DDef:
     except (ValueError, RecursionError) as exc:   # JSON syntax, too many digits, too deep
         raise World3DError("not valid JSON: %s" % str(exc)[:120]) from None
     w = _obj("world", data, ("spawn",), ("terrain", "sun", "sky", "objects", "camera", "playershape", "groundspawn",
-                                       "weapons3d"))
+                                       "weapons3d", "water"))
     terrain = None
     half, lo, hi = 1024.0, 0.0, 0.0
     if "terrain" in w:
@@ -538,6 +607,7 @@ def parse_world3d(text: str, mod_time: int = 0) -> World3DDef:
                   camera_offset=_vec("camera", w.get("camera", [0.0, -5.0, 2.0]), 3, -100.0, 100.0),
                   player_shape=_file_name("playershape", w.get("playershape", ""), MAX_SHAPE_BYTES))
     min_z, max_z = lo - 100.0, hi + 1000.0
+    scene.waters = _water(w.get("water", []), terrain, half, min_z, max_z)
     sx, sy, sz = scene.spawn
     if abs(sx) > half or abs(sy) > half or not min_z <= sz <= max_z:
         raise World3DError("spawn is outside the terrain")

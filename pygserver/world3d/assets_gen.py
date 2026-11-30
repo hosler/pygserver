@@ -247,6 +247,20 @@ def _plaster(seed: int, S: int = TEXTURE_SIZE) -> bytes:
     return _pixels(S, px)
 
 
+def _water(seed: int, S: int = TEXTURE_SIZE) -> bytes:
+    """Teal water with soft ripple bands and a few pale glints; tiles like the other textures."""
+    big, ripple = _Fbm(3, 3, 4, seed), _Fbm(S // 16, S // 32, 2, seed + 1)
+    deep, shallow = (22.0, 78.0, 110.0), (70.0, 150.0, 170.0)
+
+    def px(x: int, y: int) -> Color:
+        band = 0.5 + 0.5 * math.sin(2 * math.pi * (3 * y / S + 1.5 * ripple.at(x / S, y / S)))
+        c = _mix(deep, shallow, 0.25 + 0.5 * big.at(x / S, y / S) + 0.25 * band)
+        glint = 40.0 if ripple.at(x / S, y / S) > 0.78 else 0.0
+        s = _speckle(x, y, seed + 2, 4)
+        return (c[0] + glint + s, c[1] + glint + s, c[2] + glint * 0.8 + s)
+    return _pixels(S, px)
+
+
 ZENITH = (62.0, 112.0, 206.0)
 HORIZON = (158.0, 198.0, 236.0)
 #: Fog colour that matches the horizon band of the sky (0..1), for the world file's sky entry.
@@ -571,7 +585,7 @@ def build_assets(seed: int = 1) -> Dict[str, bytes]:
     """Every generated file, ``{file name: bytes}``; the same seed gives the same bytes."""
     out: Dict[str, bytes] = {}
     for name, fn in (("grass", _grass), ("sand", _sand), ("rock", _rock), ("dirt", _dirt), ("wood", _wood),
-                     ("stone", _stone), ("roof", _roof), ("leaves", _leaves), ("plaster", _plaster)):
+                     ("stone", _stone), ("roof", _roof), ("leaves", _leaves), ("plaster", _plaster), ("water", _water)):
         size = TERRAIN_TEXTURE_SIZE if name in TERRAIN_TEXTURES else TEXTURE_SIZE
         out[name + ".png"] = encode_png(size, size, fn(seed + len(out) * 101, size))
     sides = _sky_sides(seed + 900)

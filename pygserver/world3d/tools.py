@@ -306,6 +306,22 @@ def _stem(name: str) -> str:
     return base
 
 
+def _weapon_names(folder: Path) -> Dict[str, Path]:
+    """Lower-case weapon name -> file, for the weapon files (GRAWP001 header, REALNAME line) in ``folder``."""
+    from ..gs2 import parse_weapon_file
+    out: Dict[str, Path] = {}
+    if not folder.is_dir():
+        return out
+    for path in sorted(folder.glob("weapon*.txt"))[:4096]:
+        try:
+            parsed = parse_weapon_file(_read_file(path, 1 << 20, "weapon file").decode("latin-1"))
+        except ToolError:
+            continue
+        if parsed is not None:
+            out.setdefault(parsed[0].lower(), path)
+    return out
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     path = Path(args.world)
     try:
@@ -335,6 +351,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
     for o in sc.objects:
         kinds[o.shape or "(box)"] = kinds.get(o.shape or "(box)", 0) + 1
     print("objects: %d (%s)" % (len(sc.objects), ", ".join("%s x%d" % kv for kv in sorted(kinds.items()))))
+    for k in sc.waters:
+        print("water: %s, %g x %g m at (%.1f, %.1f), surface %.1f m, depth %g m, textures %s"
+              % (k.name, k.extent[0], k.extent[1], k.position[0], k.position[1], k.surface_height, k.extent[2],
+                 ", ".join(n for n in k.textures if n) or "(none)"))
+    print("weapons3d: %s" % (", ".join(d.weapons3d) or "(none)"))
     print("spawn: %.1f, %.1f, %.1f; camera offset %s; player shape: %s"
           % (*sc.spawn, tuple(sc.camera_offset), sc.player_shape or "(none)"))
     if args.root:
@@ -387,6 +408,16 @@ def cmd_validate(args: argparse.Namespace) -> int:
         for n in sc.sky.textures.split(","):
             if n:
                 need_texture(n, "sky")
+    for k in sc.waters:
+        for n in (*k.textures, *k.submerge_textures):
+            if n:
+                need_texture(n, 'water "%s"' % k.name)
+    # weapons3d: each name must be a weapon file the server would load from <root>/weapons.
+    weapons = _weapon_names(root / "weapons")
+    for n in d.weapons3d:
+        if n.lower() not in weapons:
+            missing += 1
+            print("  MISSING weapon %s (weapons3d; no weapon file in %s names it)" % (n, root / "weapons"))
     print("missing or unreadable files: %d" % missing)
     return 2 if missing and args.strict else 0
 

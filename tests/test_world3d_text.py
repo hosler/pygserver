@@ -441,7 +441,7 @@ def test_the_example_world_lists_a_weapon_the_server_has_and_it_compiles():
     from pygserver.world3d.config3d import load_world3d
     root = os.path.join(os.path.dirname(__file__), "..")
     d = load_world3d(ServerConfig(base_dir=root, enable3d=True).resolve_world3d_path())
-    assert d.weapons3d == ("DayNight3D",)
+    assert d.weapons3d == ("DayNight3D", "GuiDemo3D")
     src = _example_weapon_source()
     assert "REALNAME DayNight3D" in src and "MissionGroup" in src
     assert "client." not in src                  # it sets no flag (flags are saved with the account)
