@@ -122,7 +122,11 @@ def test_png_matches_a_second_decoder():
 
 SHAPE_HEIGHTS = {"figure.3ds": (1.7, 1.9), "tower.3ds": (11.0, 14.0), "house.3ds": (4.5, 6.5),
                  "crate.3ds": (0.9, 1.1), "tree.3ds": (5.0, 8.0), "lantern.3ds": (2.3, 3.0),
-                 "wall.3ds": (0.8, 1.2), "signpost.3ds": (2.0, 2.6)}
+                 "wall.3ds": (0.8, 1.2), "signpost.3ds": (2.0, 2.6),
+                 # shapes of a world derived from 2D tiles
+                 "bush.3ds": (0.8, 1.1), "boulder.3ds": (0.6, 1.0), "sign.3ds": (1.2, 1.6), "chest.3ds": (0.6, 1.0),
+                 "marker.3ds": (0.05, 0.2), "blocker.3ds": (0.7, 1.1), "house2.3ds": (4.5, 6.0),
+                 "house3.3ds": (5.0, 6.5), "house4.3ds": (3.0, 4.5)}
 
 
 def test_shapes_parse_with_the_client_loader_and_have_sensible_size():
@@ -165,3 +169,32 @@ def test_write_assets_writes_only_the_fixed_names(tmp_path, monkeypatch):
     written = assets_gen.write_assets(out)
     assert sorted(p.name for p in out.iterdir()) == sorted(assets()) == sorted(p.name for p in written)
     assert not [p for p in tmp_path.iterdir() if p != out]
+
+
+DERIVED_SHAPES = ("bush.3ds", "boulder.3ds", "sign.3ds", "chest.3ds", "marker.3ds", "blocker.3ds",
+                  "house2.3ds", "house3.3ds", "house4.3ds")
+
+
+def test_the_derived_world_shapes_are_all_generated_and_small():
+    for name in DERIVED_SHAPES + ("house.3ds", "tree.3ds", "wall.3ds"):
+        assert name in assets() and len(assets()[name]) < 6000, name
+
+
+def test_the_house_variants_share_the_footprint_the_derive_scales():
+    """derive_objects scales every house shape by footprint / (6 x 5 m): walls, eaves and the front step of
+    each variant stay within a metre of that."""
+    three_ds = client_three_ds()
+    for name in ("house.3ds", "house2.3ds", "house3.3ds", "house4.3ds"):
+        shape = three_ds.parse_3ds(assets()[name])
+        assert 3.0 <= shape.bounds_max[0] <= 3.6 and -3.6 <= shape.bounds_min[0] <= -3.0, name
+        assert 2.5 <= shape.bounds_max[1] <= 3.3 and -3.3 <= shape.bounds_min[1] <= -2.5, name
+        assert abs(shape.bounds_min[2]) < 1e-5, name
+
+
+def test_the_marker_is_flat_and_carries_a_transparency_chunk():
+    three_ds = client_three_ds()
+    data = assets()["marker.3ds"]
+    shape = three_ds.parse_3ds(data)
+    assert shape.bounds_max[2] <= 0.11 and shape.bounds_max[0] == pytest.approx(0.5) == -shape.bounds_min[0]
+    assert b"\x50\xa0" in data                                # the .3ds material transparency chunk (0xA050)
+    assert b"\x50\xa0" not in assets()["house.3ds"]          # shapes without it are byte for byte as before

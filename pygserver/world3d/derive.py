@@ -1,8 +1,9 @@
-"""A 3D world derived from the server's own 2D tiles ("one world, two views", stage 1).
+"""A 3D world derived from the server's own 2D tiles ("one world, two views", stages 1 and 2).
 
-Terrain and water only: no objects, no players. The result is a ``World3DDef`` built from a world
-dict by the same ``parse_world3d`` that reads a world file, so a derived world passes exactly the
-validation of a loaded one.
+Terrain, water and scene objects (``derive_objects``: doors, signs, chests, houses, trees, rocks,
+bushes, walls); no players. The result is a ``World3DDef`` built from a world dict by the same
+``parse_world3d`` that reads a world file, so a derived world passes exactly the validation of a
+loaded one.
 
 From the tiles (the tile-type table the server picks per level, ``tiletypes.strict_tile_type``,
 read through ``Level.tile_type_at`` as the 2D collision does):
@@ -11,12 +12,14 @@ read through ``Level.tile_type_at`` as the 2D collision does):
   a tile outside the map, or in a window cell the gmap leaves empty, is flat BORDER ground (2D
   collision calls those blocking; a 3D player is kept in by the terrain edge instead);
 * tile heights: ground 0 m, water -1.0 m, lava -0.5 m, plateau 1.5 m. Only tiles covered by a fully
-  blocking 3 x 3 square (a morphological opening) are plateaus, so houses' thin walls, fences and
-  tree lines stay flat and only large masses rise (stage 2 will place objects on them);
+  blocking 3 x 3 square (a morphological opening) of tiles that no object explains are plateaus, so
+  houses, trees, fences and tree lines stay flat (they are objects now) and only natural masses (the
+  shore cliffs) rise;
 * corner heights (the 256 x 256 sample grid, sample (i, j) at x = i - 128, y = j - 128): the mean of
   the four tiles around the corner, then one 3 x 3 blur, except at corners that touch water or lava, so
   shores keep their depth; plateau edges become slopes about two tiles wide. Rounded to 1/8 m (the
-  wire unit);
+  wire unit). The corners under a house footprint are then set to one level (their median), so a
+  building stands on flat ground;
 * materials per cell: rock on plateaus, sand on water, within one tile of water and on tile type 8
   (near water), dirt for swamp, lava and the configured path tile ids, grass elsewhere. Paths are
   grass unless ``path_tiles`` names tile ids (they are tileset specific: no default set);
@@ -24,6 +27,10 @@ read through ``Level.tile_type_at`` as the 2D collision does):
   same span), each grown by :data:`WATER_MARGIN` so the surface meets the sloping shore. Over the
   scene's cap, one block per connected area (its bounding box: land above the surface hides the
   extra), and over the cap again the largest ones.
+
+* objects: every object is placed with ``ground`` (the server adds the terrain height at its centre to
+  the object's z), so none floats or sinks; names are made from world tile coordinates, so they are
+  the same on every run.
 
 The grid has 256 samples per axis, so the east and north edge cells reuse the last sample.
 """
@@ -39,11 +46,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from reborn_protocol import coords
 from reborn_protocol.link3d.scene import MAX_WATERS
 
-from . import tilemap
+from . import derive_objects, tilemap
+from .derive_objects import Features
 from .tilemap import GRID_SQUARES, Window
 
 #: Bump when the output for the same input changes: it is part of the cache key.
-DERIVE_VERSION = 1
+DERIVE_VERSION = 2
 
 GROUND, WATER, LAVA, SWAMP, BLOCK, BORDER = range(6)
 CLASS_NAMES = ("ground", "water", "lava", "swamp", "block", "border")
@@ -94,6 +102,10 @@ class DeriveInput:
     path_tiles: frozenset = frozenset()
     #: the map's size in tiles (clamps nothing here; kept so the tool can print it)
     extent: Tuple[int, int] = (0, 0)
+    #: the level links, signs and chests in world tiles; None: no objects from level data
+    features: Optional[Features] = None
+    #: False: terrain and water only
+    objects: bool = True
 
 
 @dataclass
@@ -110,6 +122,8 @@ class Derived:
     seconds: float = 0.0
     plateau_cells: int = 0
     notes: List[str] = field(default_factory=list)
+    objects: List[derive_objects.ObjectSpec] = field(default_factory=list)
+    object_report: Optional[derive_objects.Report] = None
 
 
 def classify(tile_type: int) -> int:
@@ -150,10 +164,11 @@ def _fill_classes(inp: DeriveInput) -> Tuple[List[List[int]], List[List[bool]], 
     return classes, near, pathy
 
 
-def _plateaus(classes: List[List[int]]) -> List[List[bool]]:
-    """Cells covered by a 3 x 3 square of blocking cells."""
+def _plateaus(classes: List[List[int]], explained: Optional[List[List[bool]]] = None) -> List[List[bool]]:
+    """Cells covered by a 3 x 3 square of blocking cells that no object explains."""
     n = GRID_SQUARES
-    block = [[c == BLOCK for c in row] for row in classes]
+    block = [[c == BLOCK and not (explained is not None and explained[j][i]) for i, c in enumerate(row)]
+             for j, row in enumerate(classes)]
     # horizontal runs of three, then vertical runs of three
     h = [[row[i] and row[i + 1] and row[i + 2] for i in range(n - 2)] for row in block]
     core = [[h[j][i] and h[j + 1][i] and h[j + 2][i] for i in range(n - 2)] for j in range(n - 2)]
@@ -203,6 +218,24 @@ def _corner_heights(tiles: List[List[float]], classes: List[List[int]]) -> List[
                     else round((up[i] + mid[i] + dn[i]) / 3.0 * HEIGHT_STEP) / HEIGHT_STEP
                     for i in range(n)])
     return out
+
+
+def _flatten_footprints(heights: List[List[float]], window: Window,
+                        footprints: Sequence[Tuple[int, int, int, int]]) -> None:
+    """Set the corners under each house footprint to their median height: the building stands level."""
+    n = GRID_SQUARES
+    for wx, wy, w, h in footprints:
+        ci, cj = tilemap.tile_cell(window, wx, wy)      # the footprint's north-west cell
+        i0, i1 = max(ci, 0), min(ci + w, n - 1)
+        j0, j1 = max(cj - h + 1, 0), min(cj + 1, n - 1)
+        if i0 > i1 or j0 > j1:
+            continue
+        values = sorted(heights[j][i] for j in range(j0, j1 + 1) for i in range(i0, i1 + 1))
+        level = values[len(values) // 2]
+        for j in range(j0, j1 + 1):
+            row = heights[j]
+            for i in range(i0, i1 + 1):
+                row[i] = level
 
 
 def _materials(classes, plateau, near, pathy) -> List[List[int]]:
@@ -310,9 +343,20 @@ def _water_blocks(mask, rects, notes) -> List[Tuple[int, int, int, int]]:
 def derive(inp: DeriveInput) -> Derived:
     t0 = time.perf_counter()
     classes, near, pathy = _fill_classes(inp)
-    plateau = _plateaus(classes)
+    rec = None
+    explained = None
+    if inp.objects:
+        rec = derive_objects.recognise(inp.window, inp.segments, inp.features, inp.start)
+        explained = [[False] * GRID_SQUARES for _ in range(GRID_SQUARES)]
+        for wx, wy in rec.explained:
+            ci, cj = tilemap.tile_cell(inp.window, wx, wy)
+            if 0 <= ci < GRID_SQUARES and 0 <= cj < GRID_SQUARES:
+                explained[cj][ci] = True
+    plateau = _plateaus(classes, explained)
     tile_h = _tile_heights(classes, plateau)
     heights = _corner_heights(tile_h, classes)
+    if rec is not None:
+        _flatten_footprints(heights, inp.window, rec.footprints)
     materials = _materials(classes, plateau, near, pathy)
     water_mask = [[c == WATER for c in row] for row in classes]
     rects = merge_rectangles(water_mask)
@@ -323,8 +367,16 @@ def derive(inp: DeriveInput) -> Derived:
     else:
         spawn = (0.0, 0.0)
         notes.append("the start position is not in the window: spawn at the window centre")
+    objects = rec.objects if rec is not None else []
+    if rec is not None:
+        from .config3d import ground_height
+        objects = derive_objects.drop_sloped(objects, lambda x, y: ground_height(heights, 1, x, y), rec.report)
+    if rec is not None and rec.report.dropped:
+        notes.append("objects over the cap of %d: dropped %s" % (
+            derive_objects.MAX_DERIVED_OBJECTS, ", ".join("%d %s" % (v, k) for k, v in rec.report.dropped.items())))
     return Derived(inp.window, classes, heights, materials, rects, blocks, spawn,
-                   time.perf_counter() - t0, sum(map(sum, plateau)), notes)
+                   time.perf_counter() - t0, sum(map(sum, plateau)), notes, objects,
+                   rec.report if rec is not None else None)
 
 
 def to_world_dict(d: Derived) -> Dict[str, Any]:
@@ -346,6 +398,8 @@ def to_world_dict(d: Derived) -> Dict[str, Any]:
     }
     if water:
         world["water"] = water
+    if d.objects:
+        world["objects"] = [o.as_dict() for o in d.objects]
     return world
 
 
@@ -453,6 +507,7 @@ def tileset_of(config: Any, level_name: str) -> int:
 def load_input(plan: Plan, config: Any, world: Any) -> DeriveInput:
     """Read the planned levels through the server's loader and tile-type lookup."""
     segments: Dict[Tuple[int, int], Segment] = {}
+    features = Features()
     for cell, level_name in sorted(plan.cells.items()):
         level = world.get_level(level_name)
         if level is None:
@@ -462,4 +517,17 @@ def load_input(plan: Plan, config: Any, world: Any) -> DeriveInput:
         types = [level.tile_type_at(x, y, tileset) for y in range(coords.LEVEL_SIZE)
                  for x in range(coords.LEVEL_SIZE)]
         segments[cell] = Segment(ids, types)
-    return DeriveInput(plan.window, segments, plan.start, plan.path_tiles, plan.extent)
+        size = coords.LEVEL_SIZE
+        ox, oy = cell[0] * size, cell[1] * size
+        for link in level.get_links():
+            try:
+                features.links.append(derive_objects.LinkFeature(
+                    ox + int(link["x"]), oy + int(link["y"]), int(link["width"]), int(link["height"]),
+                    str(link.get("dest_level", "")), str(link.get("dest_x", "")), str(link.get("dest_y", ""))))
+            except (KeyError, TypeError, ValueError):
+                continue
+        for (sx, sy), text in sorted(level.get_signs().items()):
+            features.signs.append(derive_objects.SignFeature(ox + int(sx), oy + int(sy), str(text)))
+        for chest in level.get_chest_defs():
+            features.chests.append(derive_objects.ChestFeature(ox + int(chest["x"]), oy + int(chest["y"])))
+    return DeriveInput(plan.window, segments, plan.start, plan.path_tiles, plan.extent, features)

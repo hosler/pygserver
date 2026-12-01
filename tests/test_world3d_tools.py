@@ -47,7 +47,7 @@ def test_gen_assets_writes_the_set_and_nothing_else(tmp_path, capsys):
     assert run("gen-assets", out) == 0
     assert sorted(p.name for p in out.iterdir()) == sorted(assets())
     assert [p.name for p in tmp_path.iterdir()] == ["content"]
-    assert "wrote 24 files" in capsys.readouterr().out
+    assert "wrote 33 files" in capsys.readouterr().out
 
 
 def test_gen_assets_refuses_a_file_or_a_link_as_the_folder(tmp_path, capsys):
@@ -334,3 +334,23 @@ def test_a_converted_world_validates(tmp_path):
     out = tmp_path / "w.json"
     assert run("convert-world", src, "--out", out) == 0
     assert run("validate", out, "--root", tmp_path) == 0
+
+
+# -- derive ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not (ROOT.parent / "funtimes-pygserver" / "world" / "chicken.gmap").is_file(),
+                    reason="funtimes-pygserver is not here")
+def test_derive_reports_the_object_counts_by_kind(capsys, tmp_path):
+    out = tmp_path / "derived.json"
+    assert run("derive", ROOT.parent / "funtimes-pygserver", "--source", "gmap:chicken", "--no-cache",
+               "--out", out) == 0
+    text = capsys.readouterr().out
+    assert "objects in the scene:" in text and "objects: " in text and "(cap 900)" in text
+    for kind in ("door", "sign", "chest", "house", "tree"):
+        assert any(line.split()[:1] == [kind] for line in text.splitlines()), kind
+    assert "blocking tiles" in text and "natural cliff" in text
+    world = json.loads(out.read_text())
+    assert 0 < len(world["objects"]) <= 900 and all(o["ground"] for o in world["objects"])
+    names = [o["name"].lower() for o in world["objects"]]
+    assert len(set(names)) == len(names)

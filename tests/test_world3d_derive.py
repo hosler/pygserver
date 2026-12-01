@@ -90,7 +90,7 @@ def test_only_large_blocking_masses_become_plateaus():
         if 30 <= x < 32 and 30 <= y < 32:       # 2 x 2: too small
             return 20
         return 0
-    d = build({(0, 0): segment(tiles)})
+    d = build({(0, 0): segment(tiles)}, objects=False)        # no object rules: only the terrain rule
     h = lambda lx, ly: ground_height(d.heights, 1, *tilemap.world_to_3d(d.window, lx + 0.5, ly + 0.5))
     assert h(12.5, 12.5) == pytest.approx(derive.H_PLATEAU, abs=0.2)
     assert h(25.5, 40.0) < 0.5 and h(30.5, 30.5) < 0.5

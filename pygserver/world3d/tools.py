@@ -619,6 +619,17 @@ def cmd_derive(args: argparse.Namespace) -> int:
           % (min(flat), max(flat), len(sc.waters), *sc.spawn))
     print("materials: " + ", ".join("%s %d" % (n, c) for n, c in zip(sc.terrain.material_names, counts)))
     print("time: %.3f s (%s)" % (seconds, "cache hit" if hit else "derived"))
+    print("objects in the scene: %d" % len(sc.objects))
+    if d is not None and d.object_report is not None:
+        for line in d.object_report.lines():
+            print(line)
+    elif d is None:
+        by_kind: dict = {}
+        for o in sc.objects:
+            kind = o.name.split(" ")[0].rstrip(":").lower()
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+        print("objects by name (cache hit, so no derive report): "
+              + ", ".join("%s %d" % kv for kv in sorted(by_kind.items())))
     if d is not None:
         for note in d.notes:
             print("note: " + note)

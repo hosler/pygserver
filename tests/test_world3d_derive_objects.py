@@ -1,0 +1,303 @@
+"""Scene objects recognised in the 2D tiles of a derived 3D world (world3d/derive_objects.py)."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pygserver.config import ServerConfig
+from pygserver.world import World
+from pygserver.world3d import derive, derive_cache, derive_objects as do, tilemap
+from pygserver.world3d.config3d import ground_height, parse_world3d
+from pygserver.world3d.derive import DeriveInput, Segment
+from pygserver.world3d.tilemap import Window
+
+REPO = Path(__file__).resolve().parents[2]
+FUNTIMES = REPO / "funtimes-pygserver"
+ORIGIN = (32.0, 32.0)        # a 1 x 1 window: the 3D origin is the segment's centre
+
+
+def seg(blocks=(), ids=None, water=()):
+    """A 64 x 64 segment: ``blocks`` are (x, y, w, h) blocking rectangles, ``ids`` {(x, y): tile id}."""
+    types = [0] * 4096
+    tile_ids = [0x7ff] * 4096
+    for x0, y0, w, h in blocks:
+        for y in range(y0, y0 + h):
+            for x in range(x0, x0 + w):
+                types[y * 64 + x] = 22
+    for x0, y0, w, h in water:
+        for y in range(y0, y0 + h):
+            for x in range(x0, x0 + w):
+                types[y * 64 + x] = 11
+    for (x, y), i in (ids or {}).items():
+        tile_ids[y * 64 + x] = i
+    return Segment(tile_ids, types)
+
+
+def recognise(segment, features=None, cap=do.MAX_DERIVED_OBJECTS, start=None):
+    return do.recognise(Window(0, 0, 1, 1), {(0, 0): segment}, features, start, cap)
+
+
+def of(rec, kind):
+    return [o for o in rec.objects if o.kind == kind]
+
+
+def stamp(ids, x, y, base, w, h):
+    for dy in range(h):
+        for dx in range(w):
+            ids[(x + dx, y + dy)] = base + dx + 16 * dy
+
+
+# -- buildings, and what a building is not ---------------------------------------------------------------
+
+
+def test_a_compact_blocking_mass_away_from_the_water_is_a_house_and_is_not_a_plateau():
+    s = seg(blocks=[(20, 20, 8, 6)])
+    d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): s}))
+    houses = [o for o in d.objects if o.kind == "house"]
+    assert len(houses) == 1
+    h = houses[0]
+    assert h.shape in do.HOUSE_SHAPES
+    assert h.footprint == (20, 20, 8, 6)
+    assert h.scale[0] == pytest.approx(8 / 6.0) and h.scale[1] == pytest.approx(6 / 5.0)
+    assert d.plateau_cells == 0
+    # the centre of the footprint in 3D: east of the origin, south of it is -y
+    assert (h.x, h.y) == (24.0 - ORIGIN[0], -(23.0 - ORIGIN[1]))
+
+
+def test_the_ground_under_a_house_is_one_level_and_the_house_stands_on_it():
+    # a cliff one tile east of the house (it is within four tiles of the water): the blur would tilt the footprint
+    s = seg(blocks=[(20, 20, 8, 6), (29, 18, 3, 10)], water=[(33, 10, 10, 30)])
+    d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): s}))
+    assert d.plateau_cells == 30 and [o.kind for o in d.objects] == ["house"]
+    ci, cj = tilemap.tile_cell(d.window, 20, 20)
+    corners = {d.heights[j][i] for j in range(cj - 5, cj + 2) for i in range(ci, ci + 9)}
+    assert len(corners) == 1                                  # every corner of the footprint is at one height
+    assert max(map(max, d.heights)) > 1.0                     # while the cliff beside it stands
+    world = derive.to_world_dict(d)
+    assert world["objects"][0]["ground"] is True
+
+
+def test_a_blocking_mass_at_the_water_is_a_cliff_not_a_house():
+    s = seg(blocks=[(20, 20, 4, 4)], water=[(10, 14, 20, 6)])      # every tile within four of the water
+    rec = recognise(s)
+    assert not rec.objects
+    assert rec.report.natural == 16
+    d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): s}))
+    assert d.plateau_cells == 16                               # the terrain keeps it as a plateau
+
+
+def test_a_long_hall_is_cut_into_houses_of_at_most_twelve_tiles():
+    rec = recognise(seg(blocks=[(10, 20, 30, 5)]))
+    houses = of(rec, "house")
+    assert len(houses) == 3 and sorted(h.footprint[2] for h in houses) == [10, 10, 10]
+
+
+def test_a_one_tile_line_is_a_wall_and_a_lone_tile_a_blocker():
+    rec = recognise(seg(blocks=[(10, 10, 12, 1), (40, 40, 1, 1)]))
+    assert not of(rec, "house")
+    walls = of(rec, "wall")
+    assert len(walls) == 2 and sum(w.scale[0] * 4 for w in walls) == pytest.approx(12.0)
+    assert len(of(rec, "blocker")) == 1
+
+
+def test_a_thin_leftover_beside_a_house_belongs_to_the_house():
+    rec = recognise(seg(blocks=[(10, 10, 6, 5), (16, 10, 1, 5)]))          # an eave one tile wide
+    assert len(of(rec, "house")) == 1 and not of(rec, "wall") and not of(rec, "blocker")
+    assert rec.report.unexplained == 0
+
+
+# -- patterns ------------------------------------------------------------------------------------------
+
+
+def test_the_reference_lift_patterns_are_bushes_boulders_and_vases_and_a_row_of_bushes_is_one_hedge():
+    ids = {}
+    for k, (x, y) in enumerate(((10, 10), (12, 10), (14, 10))):        # three bushes in a row
+        ids.update({(x, y): 0x002, (x, y + 1): 0x012, (x + 1, y): 0x003, (x + 1, y + 1): 0x013})
+    ids.update({(30, 30): 0x022, (30, 31): 0x032, (31, 30): 0x023, (31, 31): 0x033})
+    ids.update({(40, 30): 0x2ac, (40, 31): 0x2bc, (41, 30): 0x2ad, (41, 31): 0x2bd})
+    blocks = [(10, 10, 6, 2), (30, 30, 2, 2), (40, 30, 2, 2)]
+    rec = recognise(seg(blocks=blocks, ids=ids))
+    bushes, rocks, vases = of(rec, "bush"), of(rec, "boulder"), of(rec, "vase")
+    assert len(bushes) == 1 and bushes[0].scale[0] == pytest.approx(1.5 * 3)
+    assert len(rocks) == 1 and len(vases) == 1
+    assert not of(rec, "house") and rec.report.unexplained == 0
+
+
+def test_a_big_tree_stamp_is_one_tree_even_when_its_first_row_is_overwritten():
+    ids = {}
+    stamp(ids, 20, 10, 0x009, 6, 10)
+    for dx in range(6):                                          # something drawn over the stamp's top row
+        ids[(20 + dx, 10)] = 0x0c0
+    rec = recognise(seg(blocks=[(20, 10, 6, 10)], ids=ids))
+    trees = of(rec, "tree")
+    assert len(trees) == 1 and trees[0].shape == "tree.3ds"
+    assert not of(rec, "house") and rec.report.cells["tree"] == 60
+
+
+def test_a_tile_pattern_on_non_blocking_tiles_is_not_an_object():
+    ids = {(10, 10): 0x002, (10, 11): 0x012, (11, 10): 0x003, (11, 11): 0x013}
+    assert not recognise(seg(ids=ids)).objects
+
+
+# -- level features ----------------------------------------------------------------------------------------
+
+
+def test_links_signs_and_chests_become_markers_posts_and_boxes_but_a_seam_link_does_not():
+    feats = do.Features(
+        links=[do.LinkFeature(10, 12, 2, 1, "house.nw", "30", "40"),
+               do.LinkFeature(0, 63, 64, 1, "next.nw", "playerx", "0"),         # a seam of the map
+               do.LinkFeature(5, 5, 1, 20, "x.nw", "1", "playery")],
+        signs=[do.SignFeature(20, 20, "Want a drink?#bJust chat beer.")],
+        chests=[do.ChestFeature(30, 30)])
+    rec = recognise(seg(), feats)
+    door, = of(rec, "door")
+    assert door.shape == "marker.3ds" and door.scale == (2.0, 1.0, 1.0) and door.z > 0
+    assert (door.x, door.y) == (11.0 - 32.0, -(12.5 - 32.0))
+    sign, = of(rec, "sign")
+    assert sign.name == "Sign: Want a drink?" and sign.shape == "sign.3ds"
+    assert of(rec, "chest")[0].shape == "chest.3ds"
+    assert [o.kind for o in rec.objects] == ["door", "sign", "chest"]
+
+
+@pytest.mark.parametrize("text,label", [
+    ("Hello#bWorld", "Hello"),
+    ("one\ntwo", "one"),
+    ("café \x07 bell", "caf? ? bell"),
+    ("  spaced   out  ", "spaced out"),
+    ("x" * 100, "x" * 37 + "..."),
+    ("", ""),
+])
+def test_a_sign_label_is_the_first_line_sanitised_and_capped(text, label):
+    assert do.sign_label(text) == label
+    assert len(do.sign_label(text)) <= do.SIGN_LABEL_MAX
+
+
+def test_a_sign_with_no_text_is_still_a_named_post():
+    rec = recognise(seg(), do.Features(signs=[do.SignFeature(5, 5, "")]))
+    assert rec.objects[0].name == "Sign: Sign" or rec.objects[0].name.startswith("Sign")
+
+
+def test_the_sign_board_tile_is_a_sign_object_only_when_no_level_sign_is_near():
+    ids = {(10, 10): 0x200, (10, 11): 0x210, (11, 10): 0x201, (11, 11): 0x211}
+    s = seg(blocks=[(10, 10, 2, 2)], ids=ids)
+    assert len(of(recognise(s), "sign")) == 1
+    near = do.Features(signs=[do.SignFeature(10, 12, "Hi")])
+    assert len(of(recognise(s, near), "sign")) == 1 and of(recognise(s, near), "sign")[0].name == "Sign: Hi"
+
+
+# -- names, cap, determinism -----------------------------------------------------------------------------------
+
+
+def test_names_are_unique_stable_and_printable():
+    feats = do.Features(signs=[do.SignFeature(5, 5, "Same"), do.SignFeature(9, 9, "Same")])
+    s = seg(blocks=[(20, 20, 8, 6), (40, 40, 6, 6)])
+    first, again = recognise(s, feats), recognise(s, feats)
+    names = [o.name for o in first.objects]
+    assert names == [o.name for o in again.objects]
+    assert len({n.lower() for n in names}) == len(names)
+    assert all(32 <= ord(c) < 127 and len(n) <= 64 for n in names for c in n)
+    assert "Sign: Same" in names and "Sign: Same (2)" in names
+
+
+def test_over_the_cap_decoration_goes_first_and_the_report_says_what_was_dropped():
+    blocks = [(2 + 8 * i, 2 + 8 * j, 6, 6) for i in range(6) for j in range(6)]          # 36 houses
+    blocks += [(2 + 4 * i, 55, 1, 1) for i in range(12)]                                   # 12 lone tiles
+    feats = do.Features(signs=[do.SignFeature(60, 60, "Sign")])
+    rec = recognise(seg(blocks=blocks), feats, cap=40)
+    assert len(rec.objects) == 40
+    assert rec.report.found["house"] == 36 and rec.report.kept["house"] == 36
+    assert rec.report.kept["sign"] == 1 and rec.report.kept["blocker"] == 3
+    assert rec.report.dropped == {"blocker": 9}
+    # the tiles of a dropped object are still explained: no plateau under them
+    assert rec.report.cells["blocker"] == 12
+
+
+def test_within_a_kind_the_things_nearest_the_start_are_kept():
+    blocks = [(2, 2, 4, 4), (50, 50, 4, 4)]
+    rec = recognise(seg(blocks=blocks), cap=1, start=(0, 0, 51.0, 51.0))
+    assert rec.objects[0].footprint == (50, 50, 4, 4)
+
+
+def test_the_real_cap_is_below_the_scene_and_link_limits():
+    from pygserver.world3d.config3d import MAX_OBJECTS
+    assert do.MAX_DERIVED_OBJECTS == 900 < MAX_OBJECTS == 1024
+
+
+def test_a_derived_world_with_objects_passes_the_world_file_validation_and_is_deterministic():
+    ids = {}
+    stamp(ids, 40, 10, 0x009, 6, 10)
+    feats = do.Features(links=[do.LinkFeature(10, 12, 2, 1, "h.nw", "1", "2")], chests=[do.ChestFeature(30, 30)],
+                        signs=[do.SignFeature(8, 40, "A sign")])
+    s = seg(blocks=[(20, 20, 8, 6), (40, 10, 6, 10), (50, 50, 8, 1)], ids=ids)
+
+    def build():
+        return derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): s}, features=feats))
+    d = build()
+    text = derive.world_text(d)
+    assert text == derive.world_text(build())
+    definition = parse_world3d(text, 1)
+    terrain = definition.scene.terrain
+    assert len(definition.scene.objects) == len(d.objects) >= 6
+    for spec, obj in zip(d.objects, definition.scene.objects):
+        want = ground_height(terrain.heights, 1, spec.x, spec.y) + spec.z
+        assert obj.position[2] == pytest.approx(want)          # stands on the derived ground: no float, no sink
+        assert obj.shape == spec.shape and obj.name == spec.name
+
+
+def test_the_derive_without_objects_has_no_object_list():
+    d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): seg(blocks=[(20, 20, 8, 6)])}, objects=False))
+    assert d.objects == [] and "objects" not in derive.to_world_dict(d)
+
+
+def test_the_derive_version_covers_the_object_rules():
+    assert derive.DERIVE_VERSION >= 2
+
+
+# -- a real world ------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not (FUNTIMES / "world" / "chicken.gmap").is_file(), reason="funtimes-pygserver is not here")
+def test_the_funtimes_village_gets_houses_trees_doors_signs_chests_within_the_cap(tmp_path):
+    config = ServerConfig.from_server_dir(str(FUNTIMES))
+    config.enable3d, config.world3dsource = True, "gmap:chicken"
+    config.base_dir = str(tmp_path)
+    world = World(SimpleNamespace(config=config))
+    loaded = derive_cache.load_derived(config, world, use_cache=False)
+    kept = loaded.derived.object_report.kept
+    assert kept["door"] == 10 and kept["sign"] == 2 and kept["chest"] == 4
+    assert 40 <= kept["house"] <= 150 and 15 <= kept["tree"] <= 60 and kept["boulder"] == 3 and kept["bush"] >= 10
+    assert sum(kept.values()) <= do.MAX_DERIVED_OBJECTS and not loaded.derived.object_report.dropped
+    assert loaded.derived.object_report.unexplained < 100
+    assert loaded.seconds < 5.0
+    # signs name their first line; the two village signs are where the level puts them
+    names = {o.name for o in loaded.derived.objects}
+    assert "Sign: Want a drink for 5 rupees?" in names
+    # a second derive of the same folder gives the same bytes
+    again = derive_cache.load_derived(config, world, use_cache=False)
+    assert derive.world_text(again.derived) == derive.world_text(loaded.derived)
+    # and the cache serves the objects back
+    first = derive_cache.load_derived(config, world)
+    hit = derive_cache.load_derived(config, world)
+    assert hit.cache_hit and len(hit.definition.scene.objects) == len(first.definition.scene.objects)
+
+
+def test_a_small_object_on_a_cliff_slope_is_dropped_and_one_on_flat_ground_is_kept():
+    s = seg(blocks=[(29, 18, 3, 10), (28, 22, 1, 1), (10, 40, 1, 1)], water=[(33, 10, 10, 30)])
+    d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): s}))
+    assert d.object_report.sloped == {"blocker": 1}
+    assert [o.kind for o in d.objects] == ["blocker"] and d.objects[0].name == "Block 10,40"
+    assert d.object_report.kept["blocker"] == 1 and d.object_report.dropped == {}
+    # every object left stands on ground that is level under its extent
+    ground = lambda x, y: ground_height(d.heights, 1, x, y)
+    for o in d.objects:
+        assert abs(ground(o.x - 0.4, o.y) - ground(o.x + 0.4, o.y)) <= do.MAX_SLOPE_SPREAD
+
+
+def test_the_doorway_is_not_part_of_the_house_behind_it():
+    feats = do.Features(links=[do.LinkFeature(23, 25, 2, 1, "inside.nw", "30", "40")])
+    rec = recognise(seg(blocks=[(20, 20, 8, 6)]), feats)          # the door row is the building's last row
+    house, = of(rec, "house")
+    assert house.footprint == (20, 20, 8, 5)                     # the house ends above the marker row
+    door, = of(rec, "door")
+    assert door.y < house.y                                      # and the marker is south of it (3D -y)
+    assert rec.report.cells["door"] == 2 and rec.report.unexplained == 0

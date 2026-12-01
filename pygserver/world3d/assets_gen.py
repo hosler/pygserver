@@ -405,10 +405,15 @@ class Model3ds:
 
     def __init__(self) -> None:
         self.materials: Dict[str, Tuple[str, Color]] = {}
+        self.transparency: Dict[str, int] = {}
         self.meshes: List[Mesh] = []
 
-    def material(self, name: str, texture: str = "", color: Color = (0.8, 0.8, 0.8)) -> None:
+    def material(self, name: str, texture: str = "", color: Color = (0.8, 0.8, 0.8),
+                 transparency: int = 0) -> None:
+        """``transparency`` is the .3ds percentage (0 opaque, 100 invisible); 0 writes no chunk."""
         self.materials[name] = (texture, color)
+        if transparency:
+            self.transparency[name] = max(0, min(100, int(transparency)))
 
     def mesh(self, name: str, material: str) -> Mesh:
         if material not in self.materials:
@@ -422,6 +427,8 @@ class Model3ds:
         for name, (texture, color) in self.materials.items():
             body = _c(0xA000, _name(name))
             body += _c(0xA020, _c(0x0011, bytes(int(round(v * 255)) for v in color)))
+            if name in self.transparency:
+                body += _c(0xA050, _c(0x0030, struct.pack("<H", self.transparency[name])))
             if texture:
                 body += _c(0xA200, _c(0x0030, struct.pack("<H", 100)) + _c(0xA300, _name(texture)))
             editor += _c(0xAFFF, body)
@@ -552,6 +559,163 @@ def _house() -> Model3ds:
     return m
 
 
+# -- scene objects for a world derived from 2D tiles (world3d/derive_objects.py) ----------------------
+#
+# Every shape stands on z = 0 with its centre at x = y = 0 and faces -y with its front (the 2D south,
+# where a house has its door); the house variants share the nominal footprint of ``_house`` (6 x 5 m
+# walls) so the derive scales one set of numbers to any footprint.
+
+
+def _bush() -> Model3ds:
+    m = Model3ds()
+    m.material("leaves", "leaves.png")
+    f = m.mesh("bush", "leaves")
+    f.prism(0, 0, 0.0, 0.45, 0.62, 0.66, 9, 1.0, cap_top=False)
+    f.prism(0, 0, 0.45, 0.95, 0.66, 0.3, 9, 1.0, cap_top=True)
+    f.prism(0.34, 0.12, 0.0, 0.4, 0.34, 0.36, 7, 1.0, cap_top=False)
+    f.prism(0.34, 0.12, 0.4, 0.72, 0.36, 0.1, 7, 1.0, cap_top=True)
+    return m
+
+
+def _boulder() -> Model3ds:
+    m = Model3ds()
+    m.material("rock", "rock.png")
+    r = m.mesh("boulder", "rock")
+    r.prism(0, 0, 0.0, 0.42, 0.7, 0.82, 7, 1.5, cap_top=False)
+    r.prism(0, 0, 0.42, 0.86, 0.82, 0.45, 7, 1.5, cap_top=True)
+    r.prism(0.52, -0.3, 0.0, 0.36, 0.34, 0.3, 5, 1.5, cap_top=True)
+    return m
+
+
+def _sign() -> Model3ds:
+    m = Model3ds()
+    m.material("wood", "wood.png")
+    b = m.mesh("sign", "wood")
+    b.box(-0.06, 0.06, -0.06, 0.06, 0.0, 1.35, 1.0)
+    b.box(-0.5, 0.5, -0.13, -0.06, 0.8, 1.35, 1.0)                    # the board faces -y
+    b.box(-0.55, 0.55, -0.14, -0.1, 1.3, 1.38, 1.0)                   # cap rail
+    return m
+
+
+def _chest() -> Model3ds:
+    m = Model3ds()
+    m.material("wood", "wood.png")
+    m.material("brass", "", (0.82, 0.64, 0.2))
+    w = m.mesh("body", "wood")
+    w.box(-0.55, 0.55, -0.36, 0.36, 0.0, 0.5, 1.0)
+    w.box(-0.55, 0.55, -0.36, 0.36, 0.5, 0.58, 1.0)
+    lid = m.mesh("lid", "wood")
+    lid.box(-0.5, 0.5, -0.32, 0.32, 0.58, 0.78, 1.0)
+    br = m.mesh("brass", "brass")
+    for x in (-0.38, 0.38):
+        br.box(x - 0.045, x + 0.045, -0.39, 0.39, 0.0, 0.8, 1.0)       # bands
+    br.box(-0.07, 0.07, -0.41, -0.34, 0.46, 0.7, 1.0)                  # lock plate on the -y face
+    return m
+
+
+def _marker() -> Model3ds:
+    """A flat one metre pad: a door or link marker, scaled to the link rectangle."""
+    m = Model3ds()
+    m.material("pad", "", (1.0, 0.82, 0.18), transparency=45)
+    m.material("rim", "", (1.0, 0.95, 0.6), transparency=25)
+    p = m.mesh("pad", "pad")
+    p.box(-0.5, 0.5, -0.5, 0.5, 0.0, 0.05, 1.0)
+    r = m.mesh("rim", "rim")
+    r.box(-0.5, 0.5, -0.5, -0.44, 0.05, 0.1, 1.0)
+    r.box(-0.5, 0.5, 0.44, 0.5, 0.05, 0.1, 1.0)
+    r.box(-0.5, -0.44, -0.44, 0.44, 0.05, 0.1, 1.0)
+    r.box(0.44, 0.5, -0.44, 0.44, 0.05, 0.1, 1.0)
+    return m
+
+
+def _blocker() -> Model3ds:
+    """Something small that blocks and the tiles do not name: a squat stone cairn."""
+    m = Model3ds()
+    m.material("stone", "stone.png")
+    s = m.mesh("cairn", "stone")
+    s.box(-0.48, 0.48, -0.42, 0.42, 0.0, 0.42, 1.0)
+    s.box(-0.34, 0.34, -0.3, 0.3, 0.42, 0.78, 1.0)
+    s.box(-0.4, 0.4, -0.36, 0.36, 0.78, 0.9, 1.0)
+    return m
+
+
+def _hip_roof(r: Mesh, ox: float, oy: float, eave: float, peak: float, ridge: float) -> None:
+    """A hip roof over a 2 ox by 2 oy rectangle; the ridge runs along x from -ridge to +ridge."""
+    r.quad([(-ox, -oy, eave), (ox, -oy, eave), (ridge, 0, peak), (-ridge, 0, peak)],
+           [(0, 0), (ox, 0), (ox, 1.6), (0, 1.6)])
+    r.quad([(ox, oy, eave), (-ox, oy, eave), (-ridge, 0, peak), (ridge, 0, peak)],
+           [(0, 0), (ox, 0), (ox, 1.6), (0, 1.6)])
+    r.tri([(ox, -oy, eave), (ox, oy, eave), (ridge, 0, peak)], [(0, 0), (oy, 0), (oy / 2, 1.6)])
+    r.tri([(-ox, oy, eave), (-ox, -oy, eave), (-ridge, 0, peak)], [(0, 0), (oy, 0), (oy / 2, 1.6)])
+
+
+def _house_door_and_windows(m: Model3ds, hy: float, wall: float, xs: Sequence[float]) -> None:
+    d = m.mesh("door", "wood")
+    d.box(-0.6, 0.6, -hy - 0.06, -hy + 0.02, 0.0, 2.2, 1.0)
+    gl = m.mesh("windows", "glass")
+    for x in xs:
+        gl.box(x - 0.45, x + 0.45, -hy - 0.04, -hy + 0.02, 1.2, min(2.2, wall - 0.5), 1.0)
+
+
+def _house_cottage() -> Model3ds:
+    """A stone cottage under a hip roof, with a chimney on the roof."""
+    m = Model3ds()
+    for name, tex in (("stone", "stone.png"), ("roof", "roof.png"), ("wood", "wood.png")):
+        m.material(name, tex)
+    m.material("glass", "", (0.28, 0.38, 0.5))
+    hx, hy, wall, peak, over = 3.0, 2.5, 2.8, 4.6, 0.4
+    m.mesh("walls", "stone").box(-hx, hx, -hy, hy, 0.0, wall, 1.5)
+    _hip_roof(m.mesh("roof", "roof"), hx + over, hy + over, wall - 0.3, peak, hx - hy + 0.4)
+    _house_door_and_windows(m, hy, wall, (-1.9, 1.9))
+    m.mesh("chimney", "stone").box(-1.9, -1.2, 0.5, 1.2, wall + 0.6, peak + 0.5, 1.0)
+    return m
+
+
+def _house_timber() -> Model3ds:
+    """A timber house whose gable faces the front, with a porch step."""
+    m = Model3ds()
+    for name, tex in (("wood", "wood.png"), ("roof", "roof.png"), ("stone", "stone.png"),
+                      ("plaster", "plaster.png")):
+        m.material(name, tex)
+    m.material("glass", "", (0.28, 0.38, 0.5))
+    hx, hy, wall, peak, over = 3.0, 2.5, 3.2, 5.6, 0.4
+    m.mesh("walls", "wood").box(-hx, hx, -hy, hy, 0.0, wall, 2.0)
+    g = m.mesh("gables", "plaster")
+    g.tri([(-hx, -hy - 0.02, wall), (hx, -hy - 0.02, wall), (0, -hy - 0.02, peak)], [(0, 0), (3, 0), (1.5, 1.2)])
+    g.tri([(hx, hy + 0.02, wall), (-hx, hy + 0.02, wall), (0, hy + 0.02, peak)], [(0, 0), (3, 0), (1.5, 1.2)])
+    r = m.mesh("roof", "roof")
+    ox, oy = hx + over, hy + over
+    r.quad([(ox, -oy, wall - 0.3), (ox, oy, wall - 0.3), (0.05, oy, peak + 0.05), (0.05, -oy, peak + 0.05)],
+           [(0, 0), (oy, 0), (oy, 1.8), (0, 1.8)])
+    r.quad([(-ox, oy, wall - 0.3), (-ox, -oy, wall - 0.3), (-0.05, -oy, peak + 0.05), (-0.05, oy, peak + 0.05)],
+           [(0, 0), (oy, 0), (oy, 1.8), (0, 1.8)])
+    _house_door_and_windows(m, hy, wall, (-1.9, 1.9))
+    m.mesh("step", "stone").box(-1.0, 1.0, -hy - 0.6, -hy, 0.0, 0.25, 1.0)
+    return m
+
+
+def _house_block() -> Model3ds:
+    """A flat roofed building with a parapet and a front awning (a shop or a hall)."""
+    m = Model3ds()
+    for name, tex in (("plaster", "plaster.png"), ("stone", "stone.png"), ("wood", "wood.png"),
+                      ("roof", "roof.png")):
+        m.material(name, tex)
+    m.material("glass", "", (0.28, 0.38, 0.5))
+    hx, hy, wall = 3.0, 2.5, 3.3
+    m.mesh("walls", "plaster").box(-hx, hx, -hy, hy, 0.0, wall, 2.0)
+    p = m.mesh("parapet", "stone")
+    p.box(-hx - 0.1, hx + 0.1, -hy - 0.1, hy + 0.1, wall, wall + 0.45, 1.5)
+    r = m.mesh("roof", "roof")
+    r.quad([(-hx + 0.2, -hy + 0.2, wall + 0.2), (hx - 0.2, -hy + 0.2, wall + 0.2), (hx - 0.2, hy - 0.2, wall + 0.2),
+            (-hx + 0.2, hy - 0.2, wall + 0.2)], [(0, 0), (3, 0), (3, 3), (0, 3)])
+    aw = m.mesh("awning", "wood")
+    aw.box(-2.4, 2.4, -hy - 0.7, -hy, 2.5, 2.62, 1.0)
+    for x in (-2.3, 2.3):
+        aw.box(x - 0.05, x + 0.05, -hy - 0.65, -hy - 0.55, 0.0, 2.5, 1.0)
+    _house_door_and_windows(m, hy, wall, (-1.9, 1.9))
+    return m
+
+
 def _figure() -> Model3ds:
     m = Model3ds()
     m.material("tunic", "", (0.74, 0.24, 0.2))
@@ -578,6 +742,9 @@ def _figure() -> Model3ds:
 SHAPES: Dict[str, Callable[[], Model3ds]] = {
     "tower.3ds": _tower, "house.3ds": _house, "crate.3ds": _crate, "signpost.3ds": _signpost,
     "tree.3ds": _tree, "lantern.3ds": _lantern, "wall.3ds": _wall, "figure.3ds": _figure,
+    "bush.3ds": _bush, "boulder.3ds": _boulder, "sign.3ds": _sign, "chest.3ds": _chest,
+    "marker.3ds": _marker, "blocker.3ds": _blocker, "house2.3ds": _house_cottage,
+    "house3.3ds": _house_timber, "house4.3ds": _house_block,
 }
 
 

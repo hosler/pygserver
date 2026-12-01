@@ -333,14 +333,22 @@ world3dwindow = 0,0                 # optional: gx0,gy0[,cols,rows], up to 4 x 4
 world3dpathtiles = 5,6              # optional: tile ids painted as dirt path
 ```
 
-With `world3dsource` a gmap or a level, the 3D terrain and water come from the
-server's own tiles, so a 3D client walks the ground a 2D client sees (stage 1:
-terrain and water only, no objects, no 2D/3D cross-play). One tile is one metre
+With `world3dsource` a gmap or a level, the 3D terrain, water and objects come
+from the server's own tiles, so a 3D client walks the place a 2D client sees (no
+2D/3D cross-play yet). One tile is one metre
 and a window of up to 4 x 4 segments fills the 256 x 256 terrain; the default
 window is the whole gmap (up to 4 x 4) or 4 x 4 around the start level's
 segment. North is up in both views (`world3d/tilemap.py`: 3D y runs north, 2D y
-runs south). Water tiles become lowered ground with water blocks, large
-blocking masses (3 x 3 and bigger) become rock plateaus, sand lies at shores.
+runs south). Water tiles become lowered ground with water blocks, blocking
+masses at the shore (the cliffs) become rock plateaus, sand lies at shores.
+Objects (`world3d/derive_objects.py`, at most 900): level links to other levels
+as flat door markers (map seams are skipped), signs as posts labelled with
+their first line, chests, houses from compact blocking masses of at least 3 x 3
+tiles (four shapes, scaled to the footprint, on flattened ground), the classic
+big tree, bushes, rocks and vases from the reference client's 2 x 2 tile
+patterns, walls from one-tile lines and a generic cairn for other small
+blockers. Every object is placed on the derived ground. The tool below prints
+the count of each kind and what the cap or a slope dropped.
 `world3dfile` is ignored. A gmap that is not listed in `gmaps` or cannot be
 read leaves the server running 2D only, with an error in the log.
 
