@@ -324,6 +324,34 @@ at login: those accounts still list the weapon (for example `DayNight3D`) in
 the server, delete those two entries by hand in `accounts/<name>.json`, and
 start it again. The server does not rewrite accounts for you.
 
+#### A 3D world derived from the 2D map
+
+```ini
+enable3d = true
+world3dsource = gmap:chicken        # file (default) | gmap:<name> | level:<name>
+world3dwindow = 0,0                 # optional: gx0,gy0[,cols,rows], up to 4 x 4 segments
+world3dpathtiles = 5,6              # optional: tile ids painted as dirt path
+```
+
+With `world3dsource` a gmap or a level, the 3D terrain and water come from the
+server's own tiles, so a 3D client walks the ground a 2D client sees (stage 1:
+terrain and water only, no objects, no 2D/3D cross-play). One tile is one metre
+and a window of up to 4 x 4 segments fills the 256 x 256 terrain; the default
+window is the whole gmap (up to 4 x 4) or 4 x 4 around the start level's
+segment. North is up in both views (`world3d/tilemap.py`: 3D y runs north, 2D y
+runs south). Water tiles become lowered ground with water blocks, large
+blocking masses (3 x 3 and bigger) become rock plateaus, sand lies at shores.
+`world3dfile` is ignored. A gmap that is not listed in `gmaps` or cannot be
+read leaves the server running 2D only, with an error in the log.
+
+The derived world is cached in `cache3d/` under the server folder, keyed by
+the level files, tile tables, options and the derive version, and read back
+with the same validation as a world file. Inspect it with:
+
+```
+python -m pygserver.world3d.tools derive <server dir> [--source gmap:x] [--window 0,0] [--no-cache] [--out world.json]
+```
+
 #### The example world and the build tools
 
 `config/world3d.json` is a small village on generated hills: a flattened green

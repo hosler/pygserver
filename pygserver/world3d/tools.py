@@ -568,6 +568,63 @@ def cmd_convert(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_derive(args: argparse.Namespace) -> int:
+    """Derive the 3D world from the 2D tiles of a server folder and dump it as JSON."""
+    from types import SimpleNamespace
+    from ..config import ServerConfig
+    from ..world import World
+    from .derive import DeriveError, plan_for, load_input, derive, world_text
+    from .derive_cache import load_derived
+    from .config3d import parse_world3d
+    root = Path(args.server)
+    if not (root / "config" / "serveroptions.txt").is_file():
+        raise ToolError("%s has no config/serveroptions.txt" % root)
+    config = ServerConfig.from_server_dir(str(root))
+    if args.source:
+        config.world3dsource = args.source
+    if args.window:
+        config.world3dwindow = args.window
+    if config.world3dsource.strip().lower() == "file":
+        raise ToolError("world3dsource is file: pass --source gmap:<name> or level:<name>, or set it in the options")
+    world = World(SimpleNamespace(config=config))
+    for gmap_name in config.gmaps:
+        path = Path(config.levels_dir) / gmap_name
+        if path.is_file():
+            world.load_gmap(str(path))
+    try:
+        if args.cache:
+            loaded = load_derived(config, world)
+            definition, d, hit, seconds = loaded.definition, loaded.derived, loaded.cache_hit, loaded.seconds
+            text = loaded.path.read_text(encoding="utf-8") if loaded.path is not None else (
+                world_text(d) if d is not None else None)
+        else:
+            plan = plan_for(config, world)
+            d = derive(load_input(plan, config, world))
+            text = world_text(d)
+            definition, hit, seconds = parse_world3d(text), False, d.seconds
+    except (DeriveError, World3DError) as exc:
+        raise ToolError(str(exc)) from None
+    if args.out:
+        if text is None:
+            raise ToolError("nothing to write: the derived world was not cached; pass --no-cache")
+        _write_file(Path(args.out), text.encode("utf-8"))
+    sc = definition.scene
+    flat = [h for row in sc.terrain.heights for h in row]
+    counts = [0] * len(sc.terrain.material_names)
+    for row in sc.terrain.materials:
+        for m in row:
+            counts[m] += 1
+    print("source: %s   window: %s" % (config.world3dsource, d.window.spec() if d else "(cached)"))
+    print("heights: %.3f .. %.3f m   water blocks: %d   spawn: %.2f, %.2f, %.2f"
+          % (min(flat), max(flat), len(sc.waters), *sc.spawn))
+    print("materials: " + ", ".join("%s %d" % (n, c) for n, c in zip(sc.terrain.material_names, counts)))
+    print("time: %.3f s (%s)" % (seconds, "cache hit" if hit else "derived"))
+    if d is not None:
+        for note in d.notes:
+            print("note: " + note)
+    return 0
+
+
 # -- entry -----------------------------------------------------------------------------------------------
 
 
@@ -594,6 +651,13 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("input")
     c.add_argument("--out", required=True)
     c.set_defaults(fn=cmd_convert)
+    dv = sub.add_parser("derive", help="derive the 3D world from a server folder's 2D gmap and print a summary")
+    dv.add_argument("server", help="the server folder (with config/serveroptions.txt)")
+    dv.add_argument("--source", help="override world3dsource (gmap:<name> or level:<name>)")
+    dv.add_argument("--window", help="override world3dwindow (gx0,gy0[,cols,rows])")
+    dv.add_argument("--out", help="write the derived world as JSON here")
+    dv.add_argument("--no-cache", dest="cache", action="store_false", help="derive without the cache (default: use it)")
+    dv.set_defaults(fn=cmd_derive)
     return p
 
 

@@ -32,6 +32,10 @@ def load_for_server(server: Any) -> Optional[Any]:
         return None
     from .config3d import World3DError, load_world3d
     from .world3d import World3D
+    source = str(getattr(config, "world3dsource", "file") or "file").strip()
+    if source.lower() != "file":
+        # Only a source that asks for it imports the derive code.
+        return _load_derived(server, config, World3D)
     path = config.resolve_world3d_path()
     if path is None:
         logger.error("enable3d: world3dfile %r is not a file inside the server directory; 3D is off",
@@ -44,6 +48,27 @@ def load_for_server(server: Any) -> Optional[Any]:
         return None
     logger.info("3D world loaded from %s (%d objects)", path, len(definition.scene.objects))
     return World3D(server, definition)
+
+
+def _load_derived(server: Any, config: Any, world_class: Any) -> Optional[Any]:
+    """The world derived from the 2D map (``world3dsource = gmap:<name>`` or ``level:<name>``)."""
+    from .config3d import World3DError
+    from .derive import DeriveError
+    from .derive_cache import load_derived
+    try:
+        loaded = load_derived(config, server.world)
+    except (DeriveError, World3DError) as exc:
+        logger.error("enable3d: world3dsource %s: %s; 3D is off (the 2D server runs on)",
+                     config.world3dsource, exc)
+        return None
+    except Exception:       # an unreadable level or file: the server still runs, 2D only
+        logger.exception("enable3d: world3dsource %s failed; 3D is off (the 2D server runs on)",
+                         config.world3dsource)
+        return None
+    logger.info("3D world derived from %s (%s, %.2f s%s)", config.world3dsource,
+                "cache hit" if loaded.cache_hit else "derived", loaded.seconds,
+                ", cached at %s" % loaded.path if loaded.path else "")
+    return world_class(server, loaded.definition)
 
 
 MAX_LISTED_MISSING = 10

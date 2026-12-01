@@ -381,6 +381,12 @@ class ServerConfig:
     # `world3dfile`, a path under the server directory. Read once at start.
     enable3d: bool = False
     world3dfile: str = "config/world3d.json"
+    # Where the 3D world comes from: "file" (world3dfile), "gmap:<name>" or "level:<name>" (derived
+    # from the 2D tiles, world3d/derive.py). `world3dwindow` is "gx0,gy0[,cols,rows]" ("" = centred
+    # on the start segment); `world3dpathtiles` lists tile ids painted as path.
+    world3dsource: str = "file"
+    world3dwindow: str = ""
+    world3dpathtiles: str = ""
 
     # Player.cpp:701: `onlystaff` refuses every non-staff login and makes the
     # list server report HQ level 0 (ServerList.cpp:276,479).
@@ -499,7 +505,8 @@ class ServerConfig:
         config.accounts_dir = str(server_path / "accounts")
         config.weapons_dir = str(server_path / "weapons")
         config.npcs_dir = str(server_path / "npcs")
-        if config.enable3d and config.resolve_world3d_path() is None:
+        if (config.enable3d and config.world3dsource.strip().lower() == "file"
+                and config.resolve_world3d_path() is None):
             logger.error("world3dfile %r is not a file inside %s",
                          config.world3dfile, server_path)
 
@@ -588,6 +595,12 @@ class ServerConfig:
                             config.enable3d = scalar.lower() == 'true'
                         elif key == 'world3dfile':
                             config.world3dfile = scalar
+                        elif key == 'world3dsource':
+                            config.world3dsource = scalar
+                        elif key == 'world3dwindow':
+                            config.world3dwindow = scalar
+                        elif key == 'world3dpathtiles':
+                            config.world3dpathtiles = scalar
                         elif key == 'villager_count':
                             # pygserver-only option: how many VillagerNPCs
                             # spawn on the start level (server.py:291).
@@ -786,6 +799,9 @@ class ServerConfig:
             lines.append("enable3d = true")
         if self.world3dfile != "config/world3d.json":
             lines.append(f"world3dfile = {self.world3dfile}")
+        for key in ('world3dsource', 'world3dwindow', 'world3dpathtiles'):
+            if getattr(self, key) not in ("", "file"):
+                lines.append(f"{key} = {getattr(self, key)}")
         for key in ('generation', 'default_scriptengine',
                     'default_scriptengine_client',
                     'default_scriptengine_server'):
