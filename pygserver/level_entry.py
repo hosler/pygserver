@@ -182,9 +182,17 @@ class LevelTransitions:
             # map position the coordinates fall in.
             gmap = self.server.world.get_gmap(level_name[:-len('.gmap')])
             segment = None
+            gx = gy = 0
             if gmap is not None:
-                gx, gy = int(x // 64), int(y // 64)
-                name = gmap.get_level_at(gx, gy)
+                if is_original_client(self):
+                    # PlayerClientPackets.cpp:70-73 into
+                    # PlayerClientOriginal.cpp:39-86: no lookup; the position
+                    # is kept as given and the sub-level at map position
+                    # (0,0) is served.
+                    name = gmap.get_level_at(0, 0)
+                else:
+                    gx, gy = int(x // 64), int(y // 64)
+                    name = gmap.get_level_at(gx, gy)
                 segment = self.server.world.get_level(name) if name else None
             if segment is None:
                 # PlayerClient::warp(name) on a level that will not load.

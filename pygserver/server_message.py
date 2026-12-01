@@ -20,8 +20,10 @@ on its way below the server folder, even a link that stays inside it), and at
 most MAX_MESSAGE_BYTES of it are used (the reference has no cap).
 """
 
+import errno
 import logging
 import os
+import stat
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -47,26 +49,58 @@ def rpg_window_text(server_name: str) -> str:
     return (f'"Welcome to {name}.","{VENDOR} {PRODUCT} programmed by {CREDITS}."')
 
 
+_warned = False
+
+
+def _refuse(why: str) -> str:
+    """One warning per process, so an operator whose `config/` is a symlink learns why the greeting
+    is empty without a line at every login."""
+    global _warned
+    if not _warned:
+        _warned = True
+        logger.warning("config/servermessage.html is not used: %s", why)
+    return ""
+
+
 def read_server_message(base_dir) -> str:
     """The server message for `base_dir`: the capped, single-line content of
     `<base_dir>/config/servermessage.html`, or "" when it is absent, not a
-    regular file, reached through a symlink, or unreadable."""
+    regular file, reached through a symlink, or unreadable.
+
+    The config folder is opened O_DIRECTORY | O_NOFOLLOW and the file relative to that descriptor
+    with O_NOFOLLOW | O_NONBLOCK, then checked with fstat: there is no gap between a check and the
+    open for a swap to use, and a FIFO swapped in cannot block the event loop."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        path = Path(os.path.realpath(base_dir or "."))
-        for part in MESSAGE_FILE.parts:
-            path = path / part
-            if path.is_symlink():
-                return ""
-        if not path.is_file():
-            return ""
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
-        with os.fdopen(descriptor, "rb") as handle:
-            data = handle.read(MAX_MESSAGE_BYTES)
-    except (OSError, ValueError):
+        folder = os.open(Path(os.path.realpath(base_dir or ".")) / MESSAGE_FILE.parent,
+                         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+    except FileNotFoundError:
         return ""
-    text = data.decode("latin-1").replace("\r", "").replace("\n", " ")
-    return text
+    except OSError as exc:
+        return _refuse("the config folder is a symlink or not a folder (%s)" % exc.strerror) \
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR) else ""
+    except ValueError:
+        return ""
+    try:
+        try:
+            descriptor = os.open(MESSAGE_FILE.name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0),
+                                 dir_fd=folder)
+        except FileNotFoundError:
+            return ""
+        except OSError as exc:
+            return _refuse("it is a symlink") if exc.errno == errno.ELOOP else ""
+        finally:
+            os.close(folder)
+        with os.fdopen(descriptor, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return _refuse("it is not a regular file")
+            data = handle.read(MAX_MESSAGE_BYTES + 1)
+    except OSError:
+        return ""
+    if len(data) > MAX_MESSAGE_BYTES:
+        data = data[:MAX_MESSAGE_BYTES]
+        _refuse("it is longer than %d bytes and was cut" % MAX_MESSAGE_BYTES)
+    return data.decode("latin-1").replace("\r", "").replace("\n", " ")
 
 
 def server_message_for(server) -> str:

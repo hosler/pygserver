@@ -151,10 +151,13 @@ async def test_guidemo_sets_no_flag_and_keeps_nothing_in_the_account(tmp_path):
 
 async def test_guidemo_ignores_a_3000_character_parameter(tmp_path):
     alice, got = await _press(tmp_path, "t weapon,GuiDemo3D," + "x" * 3000)
-    # Whether the text channel lets the line through or refuses it as too long, any answer is the
-    # fixed string and nothing is kept.
-    assert all(a == "clientside,GuiDemo3D,server answered" for a in _tcp_actions(alice))
-    assert all(l.params == "server answered" for l in _trigger_lines(got))
+    # The text channel refuses the over-long line, so there are exactly no answers (checked as a
+    # count: an `all(...)` over an empty list would pass whatever happened); if the line ever got
+    # through, the one answer must be the fixed string.
+    actions, lines = _tcp_actions(alice), _trigger_lines(got)
+    assert len(actions) == 0 and len(lines) == 0
+    assert all(a == "clientside,GuiDemo3D,server answered" for a in actions)
+    assert all(l.params == "server answered" for l in lines)
     assert alice.flags == {}
 
 

@@ -193,6 +193,10 @@ def test_a_warp_between_segments_of_the_gmap_only_moves_the_player(tmp_path):
     player.send_raw.reset_mock()
     run(player.warp(cell(2, 0), 10, 12))
     assert ids(player) == [PLO.PLAYERPROPS]
+    # The packet carries X2 and Y2 (pixels, sign-folded): 138 and 12 tiles.
+    expected = (PacketBuilder().write_gchar(PLPROP.X2).write_gshort(138 * 16 * 2)
+                .write_gchar(PLPROP.Y2).write_gshort(12 * 16 * 2).build())
+    assert dict(sent(player))[PLO.PLAYERPROPS] == expected
     assert (player.x, player.y) == (138, 12)
     assert player.level is server.world.get_level(cell(0, 0))
 
@@ -232,6 +236,22 @@ def test_a_client_warp_naming_a_segment_sends_that_segments_board_first(tmp_path
     got = ids(player)
     assert got.index(PLO.BOARDPACKET) < got.index(PLO.PLAYERWARP)
     assert dict(sent(player))[PLO.PLAYERWARP].endswith(b"m.gmap")
+
+
+def test_a_client_warp_naming_the_gmap_warps_with_the_position_as_given(tmp_path):
+    """PlayerClientPackets.cpp:70-73 forces `warp(gmapName, position)` and
+    PlayerClientOriginal::warp (:31-53) keeps the position, never looking up
+    a segment: (250, 10) lies outside the 3x3 map and still warps, to the
+    sub-level at map position (0,0) (:63-86)."""
+    server, player, near, far = gmap_original(tmp_path)
+    run(player.warp("a.nw", 30, 30))
+    player.send_raw.reset_mock()
+    run(player.client_warp("m.gmap", 250, 10, None))
+    got = dict(sent(player))
+    assert PLO.WARPFAILED not in got
+    assert got[PLO.PLAYERWARP].endswith(b"m.gmap")
+    assert (player.x, player.y) == (250, 10)
+    assert player.level is server.world.get_level(cell(0, 0))
 
 
 def test_a_modern_client_keeps_its_entry_sequence(tmp_path):
