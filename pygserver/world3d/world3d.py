@@ -19,7 +19,10 @@ player plus a UDP link (:class:`reborn_protocol.link3d.ServerLink`) that hangs o
   ``RELAY_INTERVAL_S``; a player entering or leaving it is created or deleted there. Chat and
   nickname changes of a player already in view go out on the tick they happen;
 * the client's text channel goes through :mod:`.textchannel`, which maps it onto the TCP
-  handlers of the same player, so a UDP peer can do nothing a TCP client of that account cannot.
+  handlers of the same player, so a UDP peer can do nothing a TCP client of that account cannot;
+* with ``world3dcrosssee`` on a world derived from a gmap, :mod:`.bridge` adds the 2D players as
+  proxies to the same relay, checks each move against the 2D tiles and walks the linked player's 2D
+  body (``World3D.bridge``; None otherwise, and nothing below changes).
 """
 from __future__ import annotations
 
@@ -106,6 +109,8 @@ class Session3D:
     nickname: str = ""
     chat: str = ""
     tcp_chat: str = ""
+    #: A chat line the 3D client typed, waiting for the cross-play bridge to put it on the 2D player.
+    chat3d: Optional[str] = None
     version: int = 0
     weapons_sent: Set[str] = field(default_factory=set)
     #: Weapons (lower-case names) waiting for the link's byte budget, and what was sent (textchannel.py).
@@ -157,6 +162,10 @@ class World3D:
         self.interest_radius = _interest_radius(self.scene)
         self._password_key = secrets.token_bytes(32)
         self._passwords: "weakref.WeakKeyDictionary[Any, bytes]" = weakref.WeakKeyDictionary()
+        #: Cross-play (``world3dcrosssee``, :mod:`.bridge`): the bridge, and the 2D players it shows
+        #: here (player id -> proxy). Both stay empty without it, and the relay is links-only.
+        self.bridge: Any = None
+        self.proxies: Dict[int, Any] = {}
 
     # -- TCP side hooks -------------------------------------------------------------------
 
@@ -175,6 +184,8 @@ class World3D:
         session = self.sessions.get(getattr(player, "id", None))
         if session is not None and session.player is player:
             self.detach(session, "logged out")
+        if self.bridge is not None:
+            self.bridge.player_left(player)
 
     # -- pairing ---------------------------------------------------------------------------
 
@@ -233,6 +244,8 @@ class World3D:
         self.sessions[player.id] = session
         self.by_address[address] = session
         self.stats.links_made += 1
+        if self.bridge is not None:
+            self.bridge.on_attach(session, now)
         logger.info("3D link for %s from %s:%d", player.account_name, address[0], address[1])
         return session
 
@@ -250,10 +263,9 @@ class World3D:
                 self.send(data, session.address)
         except Exception:   # a link that already failed may fail again on its way out
             pass
-        key = session.key
-        for other in self.sessions.values():
-            if other.visible.pop(key, None) is not None:
-                other.link.remove_object(key)
+        self.forget_object(session.key)
+        if self.bridge is not None:
+            self.bridge.on_detach(session)
         self.stats.links_closed += 1
         logger.info("3D link for %s closed: %s", getattr(session.player, "account_name", "?"), reason)
 
@@ -288,6 +300,11 @@ class World3D:
                 self.stats.link_errors += 1
                 logger.exception("3D link for %s failed; closing it", getattr(session.player, "account_name", "?"))
                 self.detach(session, "server error")
+        if self.bridge is not None:
+            try:
+                await self.bridge.tick(now)
+            except Exception:
+                logger.exception("3D cross-play bridge tick failed")
         self._relay(now)
         return sent
 
@@ -368,6 +385,9 @@ class World3D:
         session.move_budget = allowance - min(dist, allowance)
         h = d.half_extent
         pos = (max(-h, min(h, pos[0])), max(-h, min(h, pos[1])), max(d.min_z, min(d.max_z, pos[2])))
+        if self.bridge is not None:
+            # Cross-play: the step against the 2D tiles, after the speed and box clamp (bridge.py).
+            pos = self.bridge.collide(old, pos)
         clamped = any(abs(a - b) > 1e-6 for a, b in zip(pos, want))
         changed = pos != old or tuple(ev.player.axis) != session.axis or ev.player.angle != session.angle
         session.position = pos
@@ -379,6 +399,8 @@ class World3D:
         if ev.sections & _CHAT and not getattr(session.player, "is_muted", False):
             session.chat = clean_text(ev.player.chat, 200)
             changed = True
+            if self.bridge is not None:
+                session.chat3d = session.chat
         if changed:
             session.version += 1
 
@@ -396,13 +418,22 @@ class World3D:
 
     # -- the relay ---------------------------------------------------------------------------
 
+    def forget_object(self, key: Tuple[str, int]) -> None:
+        """A relayed object is gone: it leaves every link that shows it."""
+        for other in self.sessions.values():
+            if other.visible.pop(key, None) is not None:
+                other.link.remove_object(key)
+
     def _relay(self, now: float) -> None:
         sessions = list(self.sessions.values())
         if not sessions:
             return
+        # Linked players and the bridge's proxies of 2D players go through the same relay: built
+        # once per change, the same interest radius, refresh rate and nearest-K cap.
+        sources: List[Any] = sessions + list(self.proxies.values()) if self.proxies else sessions
         shape = self.scene.player_shape
-        urgent: List[Session3D] = []
-        for s in sessions:
+        urgent: List[Any] = []
+        for s in sources:
             if s.built_version == s.version:
                 continue
             prepared = prepare_object(s.scene_object(shape))
@@ -416,16 +447,16 @@ class World3D:
         for r in sessions:
             if now >= r.next_relay:
                 r.next_relay = now + RELAY_INTERVAL_S - 1e-6
-                self._refresh_view(r, sessions, enter, leave)
+                self._refresh_view(r, sources, enter, leave)
             else:
                 for o in urgent:     # chat and nickname of players in view: this tick, not later
                     if o is not r and o.key in r.visible:
                         self._send_state(r, o)
 
-    def _refresh_view(self, r: Session3D, sessions: List[Session3D], enter: float, leave: float) -> None:
+    def _refresh_view(self, r: Session3D, sessions: List[Any], enter: float, leave: float) -> None:
         rx, ry, rz = r.position
         visible = r.visible
-        near: List[Tuple[float, Session3D]] = []
+        near: List[Tuple[float, Any]] = []
         for o in sessions:
             if o is r or o.prepared is None:
                 continue
@@ -451,7 +482,7 @@ class World3D:
                 visible[key] = o.built_version
                 link.upsert_prepared(o.prepared)  # type: ignore[arg-type]
 
-    def _send_state(self, r: Session3D, o: Session3D) -> None:
+    def _send_state(self, r: Session3D, o: Any) -> None:
         """Hand ``o``'s shared, already validated state to the ghost ``r`` holds of it."""
         r.visible[o.key] = o.built_version
         r.link.upsert_prepared(o.prepared)  # type: ignore[arg-type]

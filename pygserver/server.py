@@ -123,6 +123,10 @@ class GameServer:
         self.enable3d = bool(getattr(self.config, 'enable3d', False))
         self.world3d = None
         self._endpoint3d = None
+        # Cross-play between 2D and 3D clients (world3d/bridge.py): only with
+        # `world3dcrosssee` on a world derived from a gmap; None otherwise, and
+        # then the bridge module is never imported.
+        self.bridge3d = None
 
         # Asyncio server
         self._server: Optional[asyncio.Server] = None
@@ -163,6 +167,15 @@ class GameServer:
         finally:
             await self._stop_endpoint3d()
 
+    def _attach_bridge3d(self):
+        """Cross-play (world3d/bridge.py) for a loaded 3D world derived from a
+        gmap with `world3dcrosssee` on. Otherwise the bridge is not imported."""
+        if (self.world3d is not None
+                and getattr(self.config, 'world3dcrosssee', False) is True
+                and str(getattr(self.config, 'world3dsource', 'file')).strip().lower() != 'file'):
+            from .world3d.bridge import Bridge
+            Bridge.for_server(self, self.world3d)
+
     async def _start_endpoint3d(self):
         """Open the 3D link's UDP endpoint on the game port + 1. A failed bind
         turns 3D off: the server runs, and registers, as a plain 2D server."""
@@ -175,6 +188,7 @@ class GameServer:
         except (OSError, OverflowError, ValueError) as e:
             logger.error(f"3D endpoint could not bind UDP {self.config.host}:{port}: {e}; 3D is off")
             self.world3d = None
+            self.bridge3d = None
             return
         logger.info(f"3D link listening on UDP {self.config.host}:{port}")
 
@@ -278,6 +292,7 @@ class GameServer:
             if self.world3d is not None:
                 from .world3d import warn_missing_assets
                 warn_missing_assets(self, self.world3d.definition.scene)
+                self._attach_bridge3d()
                 await self._start_endpoint3d()
 
         # List server client

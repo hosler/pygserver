@@ -387,6 +387,8 @@ class ServerConfig:
     world3dsource: str = "file"
     world3dwindow: str = ""
     world3dpathtiles: str = ""
+    # Cross-play between 2D and 3D clients on a world derived from a gmap (world3d/bridge.py).
+    world3dcrosssee: bool = False
 
     # Player.cpp:701: `onlystaff` refuses every non-staff login and makes the
     # list server report HQ level 0 (ServerList.cpp:276,479).
@@ -601,6 +603,8 @@ class ServerConfig:
                             config.world3dwindow = scalar
                         elif key == 'world3dpathtiles':
                             config.world3dpathtiles = scalar
+                        elif key == 'world3dcrosssee':
+                            config.world3dcrosssee = scalar.lower() == 'true'
                         elif key == 'villager_count':
                             # pygserver-only option: how many VillagerNPCs
                             # spawn on the start level (server.py:291).
@@ -799,6 +803,8 @@ class ServerConfig:
             lines.append("enable3d = true")
         if self.world3dfile != "config/world3d.json":
             lines.append(f"world3dfile = {self.world3dfile}")
+        if self.world3dcrosssee:
+            lines.append("world3dcrosssee = true")
         for key in ('world3dsource', 'world3dwindow', 'world3dpathtiles'):
             if getattr(self, key) not in ("", "file"):
                 lines.append(f"{key} = {getattr(self, key)}")

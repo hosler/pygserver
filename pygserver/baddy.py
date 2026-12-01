@@ -308,6 +308,9 @@ class BaddyManager:
         nearest_distance = float('inf')
 
         for player in self.server.audience.players_on_level(level.name):
+            presence = getattr(player, 'presence_3d', None)
+            if presence is not None and not presence.baddy_target:
+                continue        # a 3D presence is ignored (world3d/bridge.py)
             dx = absolute_position(player)[0] - baddy.x
             dy = absolute_position(player)[1] - baddy.y
             distance = math.sqrt(dx * dx + dy * dy)

@@ -12,6 +12,7 @@ from ..protocol.colors import normalize_colors
 from ..protocol.constants import GRALATS_MAX, PLI, PLPROP, PLPROP_GRALATS2
 from ..protocol.parsers import read_level_warp_axis
 from ..protocol.packets import (
+    build_warp_failed,
     PacketReader,
     build_other_player_props,
     parse_player_props,
@@ -71,7 +72,7 @@ class MovementHandlers:
         """PLI_LEVELWARP: no cached time, so a level the player has left this
         session keeps its board (PlayerClientPackets.cpp:54)."""
         x, y, level_name = self._read_warp(PacketReader(data))
-        if level_name:
+        if level_name and not await self._presence_warp_refused(level_name):
             await self.client_warp(level_name, x, y, None)
 
     @handles(PLI.LEVELWARPMOD)
@@ -81,24 +82,57 @@ class MovementHandlers:
         reader = PacketReader(data)
         cached_time = reader.read_gint5()
         x, y, level_name = self._read_warp(reader)
-        if level_name:
+        if level_name and not await self._presence_warp_refused(level_name):
             await self.client_warp(level_name, x, y, cached_time)
 
+    async def _presence_warp_refused(self, level_name: str) -> bool:
+        """Cross-play: a 3D presence's own client may not warp it inside the 3D
+        window (world3d/bridge.py); it gets PLO_WARPFAILED, as for any refused
+        client warp (PlayerClientPackets.cpp:63-67)."""
+        bridge = getattr(self.server, 'bridge3d', None)
+        if bridge is None or not bridge.refuses_client_warp(self, level_name):
+            return False
+        await self.send_raw(build_warp_failed(level_name))
+        return True
+
     @handles(PLI.PLAYERPROPS)
-    async def _handle_player_props(self, data: bytes):
-        """Handle PLI_PLAYERPROPS packet."""
+    async def _handle_player_props(self, data: bytes, from_bridge: bool = False):
+        """Handle PLI_PLAYERPROPS packet: the one place a client's prop update
+        is applied and relayed. The 3D bridge (world3d/bridge.py) moves a
+        linked player's 2D body by handing this same handler the packet body a
+        2D client would send."""
         # Choke point for every client-settable string prop (nickname, chat,
         # gani, head/body/sword/shield image, ...): control characters are
         # stripped once here, before anything is stored, relayed or saved.
         props = {key: sanitize_value(value)
                  for key, value in parse_player_props(data).items()}
+        presence = getattr(self, 'presence_3d', None)
+        if presence is not None and not from_bridge:
+            # The 3D bridge is the only mover of a presence's body: its own
+            # TCP client's position, direction and animation props drop.
+            for key in presence.bridge_props:
+                props.pop(key, None)
+        await MovementHandlers._apply_client_props(self, props)
+        # Cross-play (world3dcrosssee): the bridge exists only with that option
+        # on, so a 2D server pays one attribute read per packet here.
+        bridge = getattr(self.server, 'bridge3d', None)
+        if bridge is not None:
+            bridge.player_changed(self)
+
+    async def _apply_client_props(self, props: dict):
+        # A linked 3D player is a presence in the 2D world (world3d/bridge.py
+        # PresenceRules): None for every 2D client.
+        presence = getattr(self, 'presence_3d', None)
+        triggers = presence is None or presence.npc_events
         pending_revive = getattr(self, 'pending_revive', None)
 
         # Capture the last absolute position before replacing any wire axes.
         absolute_position(self)
         # Server-side sign and link tests read the state before this packet
         # is applied (PlayerProps.cpp:466-546, 1080-1115).
-        touches = touches_for_props(self, props) if self.level else []
+        touches = (touches_for_props(self, props)
+                   if self.level and (presence is None or presence.links_and_signs)
+                   else [])
         touch_props = dict(props)       # Touch.prop_index counts in this order
         if PLPROP.ATTACHNPC in props:
             kind, npc_id = props[PLPROP.ATTACHNPC]
@@ -193,7 +227,7 @@ class MovementHandlers:
         if PLPROP.GANI in props:
             self.gani = props[PLPROP.GANI]
             npc_manager = getattr(self.server, 'npc_manager', None)
-            if npc_manager is not None and self.level:
+            if npc_manager is not None and self.level and triggers:
                 await npc_manager.on_player_gani(self)
 
         # Local level chat (PLPROP_CURCHAT, sent by Client.send_level_chat via
@@ -206,7 +240,7 @@ class MovementHandlers:
         chat_changed = PLPROP.CURCHAT in props and props[PLPROP.CURCHAT] != self.chat
         if chat_changed:
             self.chat = props[PLPROP.CURCHAT]
-            if self.level and getattr(self.server, 'npc_manager', None):
+            if self.level and triggers and getattr(self.server, 'npc_manager', None):
                 await self.server.npc_manager.on_player_chats(self, self.chat)
 
         # Appearance updates
@@ -339,7 +373,7 @@ class MovementHandlers:
             # testForTouch: signs, then links, before the NPC touch
             # (PlayerClient.cpp:1775-1790).
             touch_taken = await run_touches(self, touches, touch_props)
-        if self.level and not touch_taken:
+        if self.level and not touch_taken and triggers:
             # Fire GS1 playertouchsme for NPCs the player has walked onto
             if getattr(self.server, 'npc_manager', None):
                 await self.server.npc_manager.check_touches(self)

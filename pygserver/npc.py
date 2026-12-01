@@ -2033,6 +2033,15 @@ class NPCManager:
 
     async def on_player_enters(self, player: 'Player', level: 'Level'):
         """Trigger on_player_enters for NPCs on level."""
+        presence = getattr(player, 'presence_3d', None)
+        name = getattr(level, 'name', None)
+        if presence is not None and not presence.npc_events:
+            # A 3D presence triggers no NPC events (world3d/bridge.py); the
+            # entry is recorded so its leave stays silent too.
+            suppressed = vars(player).setdefault('_npc_entry_suppressed', set())
+            suppressed.add(name)
+            return
+        vars(player).get('_npc_entry_suppressed', set()).discard(name)
         for npc in self.get_npcs_on_level(level):
             api = npc.get_api(self)
             await npc.trigger_event('on_player_enters', api, player)
@@ -2040,6 +2049,12 @@ class NPCManager:
 
     async def on_player_leaves(self, player: 'Player', level: 'Level'):
         """Trigger on_player_leaves for NPCs on level."""
+        # The leave pairs with the enter: silent exactly when the entry was
+        # (a presence's), whatever the presence is now.
+        suppressed = vars(player).get('_npc_entry_suppressed')
+        if suppressed and getattr(level, 'name', None) in suppressed:
+            suppressed.discard(level.name)
+            return
         for npc in self.get_npcs_on_level(level):
             api = npc.get_api(self)
             await npc.trigger_event('on_player_leaves', api, player)

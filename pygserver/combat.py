@@ -1115,6 +1115,9 @@ class CombatManager:
         # FourPlay TServerFlying.cpp:135: strict sprite/body rectangle overlap.
         for player in self.server.audience.players_on_level(
                 arrow.level_name, exclude={arrow.player_id}):
+            presence = getattr(player, 'presence_3d', None)
+            if presence is not None and not presence.takes_damage:
+                continue        # a 3D presence cannot be hit: the arrow flies on
             px, py = absolute_position(player)
             if not (arrow.x + width > px + 0.5 and
                     px + 2.5 > arrow.x and
@@ -1242,6 +1245,11 @@ class CombatManager:
             damage_type: Type of damage source
             attacker_id: ID of attacking player (if any)
         """
+        # A 3D presence (world3d/bridge.py PresenceRules) takes no damage and
+        # gets no PLO_HURTPLAYER knock-back.
+        presence = getattr(player, 'presence_3d', None)
+        if presence is not None and not presence.takes_damage:
+            return
         # A life ends once, even after the hit invincibility has expired.
         if player.hearts <= 0 or getattr(player, 'client_status', 0) & PLSTATUS.DEAD:
             return
@@ -1593,8 +1601,10 @@ class CombatManager:
         # damage is one heart, reduced to half at HP <= 1, for every sprite.
         for player in self.server.audience.players_on_level(
                 thrown.level.name, exclude={thrown.player.id}):
+            presence = getattr(player, 'presence_3d', None)
             if (getattr(player, 'hearts', 0) <= 0 or
-                    self.is_invincible(player.id)):
+                    self.is_invincible(player.id)
+                    or (presence is not None and not presence.takes_damage)):
                 continue
             if (abs(thrown.x - (absolute_position(player)[0] + 0.5)) < 2.0 and
                     abs(thrown.y - (absolute_position(player)[1] + 1.0)) < 2.0):

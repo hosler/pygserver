@@ -66,6 +66,10 @@ class Player(LevelTransitions, MovementHandlers, CombatHandlers, ItemHandlers,
     Implements all PLI (Player Input) packet handlers.
     """
 
+    # The presence rules (world3d/bridge.py PresenceRules) while this player is
+    # linked to the 3D world with cross-play on; None for every 2D client.
+    presence_3d = None
+
     def __init__(self, server: 'GameServer', player_id: int,
                  reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self.server = server
@@ -305,6 +309,11 @@ class Player(LevelTransitions, MovementHandlers, CombatHandlers, ItemHandlers,
         # registered _handle_profile_get/_handle_profile_set handlers
         # unreachable for game clients.
         handler = self._handlers.get(packet_id)
+        presence = getattr(self, 'presence_3d', None)
+        if presence is not None and packet_id in presence.refused_packets:
+            # A 3D presence takes no part in combat, items or baddies
+            # (world3d/bridge.py): its TCP session's packets for them drop.
+            return
         if handler:
             try:
                 await handler(packet_body)

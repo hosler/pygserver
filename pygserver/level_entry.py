@@ -387,6 +387,7 @@ class LevelTransitions:
         self._last_absolute_position = (x, y)
         self.level = level
         level.add_player(self)
+        self._level_changed_3d()
 
         if warp_packet:
             await self.send_raw(warp_packet)
@@ -419,6 +420,14 @@ class LevelTransitions:
         npc_manager = getattr(self.server, 'npc_manager', None)
         if npc_manager is not None:
             await npc_manager.on_player_enters(self, level)
+
+    def _level_changed_3d(self) -> None:
+        """Cross-play (world3d/bridge.py): a 3D presence that lands off the
+        3D window stops being one here, before any enter event or hit; one
+        attribute read with the option off."""
+        bridge = getattr(self.server, 'bridge3d', None)
+        if bridge is not None:
+            bridge.level_changed(self)
 
     # -- same level ---------------------------------------------------------
 
@@ -527,6 +536,7 @@ class LevelTransitions:
         old.remove_player(self)
         self.level = target
         target.add_player(self)
+        self._level_changed_3d()
         npc_manager = getattr(self.server, 'npc_manager', None)
         if npc_manager is not None:
             await npc_manager.on_player_leaves(self, old)

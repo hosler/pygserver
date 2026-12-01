@@ -334,8 +334,8 @@ world3dpathtiles = 5,6              # optional: tile ids painted as dirt path
 ```
 
 With `world3dsource` a gmap or a level, the 3D terrain, water and objects come
-from the server's own tiles, so a 3D client walks the place a 2D client sees (no
-2D/3D cross-play yet). One tile is one metre
+from the server's own tiles, so a 3D client walks the place a 2D client sees
+(cross-play below). One tile is one metre
 and a window of up to 4 x 4 segments fills the 256 x 256 terrain; the default
 window is the whole gmap (up to 4 x 4) or 4 x 4 around the start level's
 segment. North is up in both views (`world3d/tilemap.py`: 3D y runs north, 2D y
@@ -359,6 +359,32 @@ with the same validation as a world file. Inspect it with:
 ```
 python -m pygserver.world3d.tools derive <server dir> [--source gmap:x] [--window 0,0] [--no-cache] [--out world.json]
 ```
+
+#### Cross-play between 2D and 3D clients
+
+```ini
+world3dcrosssee = true              # needs enable3d and world3dsource = gmap:<name>
+```
+
+With a world derived from a gmap, `world3dcrosssee` lets the two kinds of client
+see each other (`world3d/bridge.py`). Off by default; off, or with a `file` or
+`level:` world, the bridge is never loaded and the 2D wire is unchanged.
+
+- A 2D player on a window segment of the gmap shows in 3D as a player figure at
+  its standing point, with its nickname, chat and facing, through the same relay
+  as linked 3D players. It leaves the 3D view in an interior or outside the
+  window and comes back on return.
+- A linked 3D player on a window segment walks its account's own 2D body: each
+  move becomes the player props a 2D client would send (position, direction,
+  walk/idle, segment crossings), so 2D clients see an ordinary player. Its chat
+  reaches 2D as that player's chat. Steps are checked against the 2D tiles:
+  walls and the map edge stop it, water does not. Only the bridge moves that
+  body; the server can still warp it, and the 3D player follows.
+- While the bridge drives the body the player is a *presence*: it takes no
+  damage, is not hunted by baddies, triggers no NPC touch, enter, chat or gani
+  events and takes no links, and its own combat, item and baddy packets are
+  dropped. In an interior or outside the window it is an ordinary 2D player.
+  The defaults and where each is enforced are listed in `world3d/bridge.py`.
 
 #### The example world and the build tools
 
