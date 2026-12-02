@@ -65,6 +65,17 @@ MAX_SPEED_MPS = 40.0
 MAX_SPEED_WINDOW_S = 1.0
 MOVE_SLACK_M = 1.0
 MOVE_BUDGET_M = MAX_SPEED_MPS * MAX_SPEED_WINDOW_S + MOVE_SLACK_M
+#: A clamp that leaves the mover where it stood sends it back this far against the refused step: a
+#: correction is then never a position the client reported, so the client can tell it from a late
+#: copy of its own report (pyReborn ``pyreborn3d/play.py``). Within NUDGE_SAME_M counts as where it stood.
+CORRECTION_NUDGE_M = 0.01
+NUDGE_SAME_M = 1e-3
+#: After the server moves a linked player (``World3D.hold_move``), the client's reports are refused until one
+#: lands within ADOPT_TAKEN_M of the new spot (it took the move) or ADOPT_HOLD_S pass. The real client does
+#: the mirror image: it ignores its own reports for about two seconds after a server move
+#: (third-party/Graal_analysis/torque/3d-state-authority-420r6-2026-11-25.md).
+ADOPT_TAKEN_M = 1.0
+ADOPT_HOLD_S = 2.0
 #: Links one source IP may hold at once.
 MAX_LINKS_PER_IP = 2
 #: Per link: datagrams handed to the link (over it the endpoint drops and counts, nothing else).
@@ -149,6 +160,11 @@ class Session3D:
     #: order was made for.
     queue: List[SceneObject] = field(default_factory=list)
     queue_origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    #: A server move the client has not taken yet, and until when it is held (``World3D.hold_move``).
+    hold: Optional[Tuple[float, float, float]] = None
+    hold_until: float = 0.0
+    #: Link events of a datagram that wait for the next service (moves are handled on arrival).
+    held: List[Any] = field(default_factory=list)
 
     key: Tuple[str, int] = field(init=False)
 
@@ -309,7 +325,8 @@ class World3D:
                     for data in session.link.poll(now):
                         self.send(data, session.address)
                         sent += 1
-                for ev in session.link.drain_events():
+                held, session.held = session.held, []
+                for ev in held + session.link.drain_events():
                     await self._on_event(session, ev, now)
                 if self.sessions.get(player.id) is not session:
                     continue
@@ -362,9 +379,24 @@ class World3D:
             session.link.datagram_received(data, now)
             if session.link.stats.internal_errors:
                 raise RuntimeError("link internal error")
+            self._take_moves(session, now)
         except Exception:
             self.stats.link_errors += 1
             self.detach(session, "server error")
+
+    def _take_moves(self, session: Session3D, now: float) -> None:
+        """Handle the datagram's moves now; its other events wait for the next service.
+
+        The link keeps the own object's snapshot (what a correction writes) equal to the client's
+        latest report (``ServerLink._apply_client_state``), so a correction made in one service and
+        a report that arrives before the next datagram goes out would send the client its own
+        report back instead of the correction. Checking each report as it arrives keeps the
+        snapshot equal to the position this server holds after every datagram."""
+        for ev in session.link.drain_events():
+            if isinstance(ev, ClientUpdate):
+                self._on_move(session, ev, now)
+            else:
+                session.held.append(ev)
 
     async def _on_event(self, session: Session3D, ev: Any, now: float) -> None:
         if isinstance(ev, ClientUpdate):
@@ -418,6 +450,16 @@ class World3D:
         want = tuple(float(c) for c in ev.position)
         if not all(math.isfinite(c) for c in want):
             want = old
+        if session.hold is not None:
+            if math.dist(want, session.hold) <= ADOPT_TAKEN_M or now >= session.hold_until:
+                session.hold = None
+            else:
+                # Written before the client saw the server's move: refused, and the move stands (the link
+                # copied the report into its snapshot; put the held position back).
+                session.link.update_player(position=old)
+                if self._take_chat(session, ev):
+                    session.version += 1
+                return
         # Speed: one distance budget per session, refilled at MAX_SPEED_MPS (a clock going
         # backwards adds nothing), so the number of updates per tick changes nothing.
         if now > session.move_budget_at:
@@ -435,8 +477,12 @@ class World3D:
         pos = (max(-h, min(h, pos[0])), max(-h, min(h, pos[1])), max(d.min_z, min(d.max_z, pos[2])))
         if self.bridge is not None:
             # Cross-play: the step against the 2D tiles, after the speed and box clamp (bridge.py).
-            pos = self.bridge.collide(old, pos)
+            pos = self.bridge.collide(old, pos, session.player.id)
         clamped = any(abs(a - b) > 1e-6 for a, b in zip(pos, want))
+        if (clamped and math.hypot(pos[0] - old[0], pos[1] - old[1]) < NUDGE_SAME_M
+                and session.move_budget >= CORRECTION_NUDGE_M):
+            pos = self._nudged(old, want)
+            session.move_budget -= math.dist(pos, old)            # the nudge is a move like any other
         changed = pos != old or tuple(ev.player.axis) != session.axis or ev.player.angle != session.angle
         session.position = pos
         session.axis, session.angle = tuple(ev.player.axis), float(ev.player.angle)
@@ -444,13 +490,40 @@ class World3D:
         if clamped:
             self.stats.moves_clamped += 1
             session.link.update_player(position=pos)
-        if ev.sections & _CHAT and not getattr(session.player, "is_muted", False):
-            session.chat = clean_text(ev.player.chat, 200)
+        if self._take_chat(session, ev):
             changed = True
-            if self.bridge is not None:
-                session.chat3d = session.chat
         if changed:
             session.version += 1
+
+    def _take_chat(self, session: Session3D, ev: ClientUpdate) -> bool:
+        """The report's chat line, when it carries one (and the player may chat): True when taken."""
+        if not ev.sections & _CHAT or getattr(session.player, "is_muted", False):
+            return False
+        session.chat = clean_text(ev.player.chat, 200)
+        if self.bridge is not None:
+            session.chat3d = session.chat
+        return True
+
+    def hold_move(self, session: Session3D, now: float) -> None:
+        """The server moved the linked player (the bridge adopted its 2D spot): reports the client wrote before it
+        saw the move are refused until one lands within ADOPT_TAKEN_M of it, or for ADOPT_HOLD_S."""
+        session.hold, session.hold_until = session.position, now + ADOPT_HOLD_S
+
+    def _nudged(self, old: Tuple[float, float, float], want: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        """``old`` moved CORRECTION_NUDGE_M against the step toward ``want``, when that spot is inside the box
+        and free of the 2D tiles, when ``old`` itself is free; else ``old``."""
+        dx, dy = want[0] - old[0], want[1] - old[1]
+        n = math.hypot(dx, dy)
+        if n < 1e-9:
+            return old
+        p = (old[0] - dx / n * CORRECTION_NUDGE_M, old[1] - dy / n * CORRECTION_NUDGE_M, old[2])
+        h = self.definition.half_extent
+        if abs(p[0]) > h or abs(p[1]) > h:
+            return old
+        bridge = self.bridge
+        if bridge is not None and (bridge.blocked(old[0], old[1]) or bridge.blocked(p[0], p[1])):
+            return old                                      # only from a free spot, and never onto tiles
+        return p
 
     def _pull_tcp_state(self, session: Session3D) -> None:
         player = session.player

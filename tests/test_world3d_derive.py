@@ -14,7 +14,7 @@ from pygserver import tiletypes
 from pygserver.config import ServerConfig
 from pygserver.level import Level
 from pygserver.world import World
-from pygserver.world3d import derive, derive_cache, tilemap
+from pygserver.world3d import derive, derive_cache, derive_objects, tilemap
 from pygserver.world3d.config3d import World3DError, ground_height, parse_world3d
 from pygserver.world3d.derive import (BLOCK, BORDER, GROUND, LAVA, SWAMP, WATER, DeriveInput, Segment)
 from pygserver.world3d.tilemap import Window
@@ -82,22 +82,49 @@ def test_water_is_lowered_and_land_is_not():
     assert centre == derive.H_WATER and far == 0.0
 
 
-def test_only_large_blocking_masses_become_plateaus():
+def test_every_unexplained_blocking_tile_rises_a_mass_with_its_slope_inside_it():
     def tiles(x, y):
         if 10 <= x < 16 and 10 <= y < 16:       # a 6 x 6 mass
             return 22
         if y == 40 and 5 <= x < 50:             # a wall, one tile thick
             return 22
-        if 30 <= x < 32 and 30 <= y < 32:       # 2 x 2: too small
+        if 30 <= x < 32 and 30 <= y < 32:       # 2 x 2
             return 20
         return 0
     d = build({(0, 0): segment(tiles)}, objects=False)        # no object rules: only the terrain rule
     h = lambda lx, ly: ground_height(d.heights, 1, *tilemap.world_to_3d(d.window, lx + 0.5, ly + 0.5))
-    assert h(12.5, 12.5) == pytest.approx(derive.H_PLATEAU, abs=0.2)
-    assert h(25.5, 40.0) < 0.5 and h(30.5, 30.5) < 0.5
+    assert h(12.5, 12.5) == pytest.approx(derive.H_PLATEAU)
+    assert h(25.5, 40.0) == pytest.approx(derive.H_PLATEAU) and h(30.5, 30.5) == pytest.approx(derive.H_PLATEAU)
     ci, cj = tilemap.tile_cell(d.window, 12, 12)
     assert d.materials[cj][ci] == derive.ROCK
-    assert d.plateau_cells == 36
+    assert d.plateau_cells == 36 + 45 + 4
+
+    def spread(lx, ly):                         # corner heights of the cell holding 2D tile (lx, ly)
+        i, j = tilemap.tile_cell(d.window, lx, ly)
+        c = [d.heights[j + dj][i + di] for di in (0, 1) for dj in (0, 1)]
+        return max(c) - min(c)
+    # the mass: its outermost cells are the slope, the ground beside it stays flat
+    assert spread(10, 12) == pytest.approx(derive.H_PLATEAU) and spread(9, 12) == 0.0
+    assert spread(12, 12) == 0.0                # inside: the flat top
+    # a line one tile wide stands full height; its slope is on the cells beside it
+    assert spread(25, 40) == 0.0 and spread(25, 39) == pytest.approx(derive.H_PLATEAU)
+
+
+def test_the_map_edge_is_a_ring_of_rock_where_the_sea_goes_on():
+    d = build({(0, 0): segment(lambda x, y: 0)}, objects=False)
+    i0, i1, j0, j1 = derive._window_cells(d.window)
+    assert d.edge_cells == (i1 - i0 + 2 * derive.EDGE_RING) * (j1 - j0 + 2 * derive.EDGE_RING) - (i1 - i0) * (j1 - j0)
+    assert d.classes[j0][i0 - 1] == derive.BLOCK and d.classes[j0][i0 - derive.EDGE_RING - 1] == derive.WATER
+    # the ring's slope starts at the map's edge: the last cell of the map is flat ground
+    assert {d.heights[j0 + 5][i0], d.heights[j0 + 5][i0 + 1]} == {0.0}
+    assert d.heights[j0 + 5][i0 - 1] == derive.H_PLATEAU
+
+
+def test_blocking_tile_types_are_the_bridges():
+    from pygserver.world3d import bridge
+    assert derive_objects.BLOCKING_TYPES == bridge.BLOCKING_TYPES
+    assert derive.classify(4) == derive.classify(23) == derive.classify(22) == derive.BLOCK
+    assert derive.classify(11) == derive.WATER and derive.classify(3) == derive.GROUND
 
 
 def test_materials_sand_by_water_dirt_for_swamp_and_lava_grass_otherwise():
@@ -397,4 +424,5 @@ def test_the_funtimes_gmap_derives_in_time_and_agrees_with_its_tiles(tmp_path):
                 water += t == 11
     assert water > 1000
     outside = 256 * 256 - d.window.cols * d.window.rows * 64 * 64        # the sea past the window
-    assert sum(w * h for _, _, w, h in d.water_cells) == water + outside
+    assert d.edge_cells > 0                                               # less its rock ring at the edge
+    assert sum(w * h for _, _, w, h in d.water_cells) == water + outside - d.edge_cells

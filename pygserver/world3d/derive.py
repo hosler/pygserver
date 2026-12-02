@@ -8,20 +8,25 @@ loaded one.
 From the tiles (the tile-type table the server picks per level, ``tiletypes.strict_tile_type``,
 read through ``Level.tile_type_at`` as the 2D collision does):
 
-* classes per tile: WATER (11), LAVA (12), SWAMP (6), BLOCK (20, 21, 22: the wall types), else GROUND;
-  a tile outside the map, or in a window cell the gmap leaves empty, is flat BORDER ground (2D
-  collision calls those blocking; a 3D player is kept in by the terrain edge instead). Past the window
-  (the terrain is 256 x 256 m, a window up to 4 x 4 segments) the sea goes on to the terrain edge, but
-  not on a side where the gmap has more segments (:func:`_extend_sea`);
-* tile heights: ground 0 m, water -1.0 m, lava -0.5 m, plateau 1.5 m. Only tiles covered by a fully
-  blocking 3 x 3 square (a morphological opening) of tiles that no object explains are plateaus, so
-  houses, trees, fences and tree lines stay flat (they are objects now) and only natural masses (the
-  shore cliffs) rise;
+* classes per tile: WATER (11), LAVA (12), SWAMP (6), BLOCK (the tile types a 2D walker cannot enter:
+  4 and 20 and up, ``derive_objects.BLOCKING_TYPES``, the cross-play bridge's rule), else GROUND;
+  a tile outside the map, or in a window cell the gmap leaves empty, is flat BORDER ground. Past the
+  window (the terrain is 256 x 256 m, a window up to 4 x 4 segments) the sea goes on to the terrain
+  edge, but not on a side where the gmap has more segments, and the first :data:`EDGE_RING` cells of
+  that sea are blocking rock: the map's edge (:func:`_extend_sea`);
+* tile heights: ground 0 m, water -1.0 m, lava -0.5 m. Every blocking tile that no kept object
+  explains is rock :data:`H_PLATEAU` high (:func:`_raised`): the natural masses (shore cliffs, ledges),
+  leftovers, the edge ring and the tiles of objects dropped for a slope or the cap. Houses, trees,
+  fences and the rest stay flat (they are objects whose boxes are fitted to their tiles: ``derive_objects``);
 * corner heights (the 256 x 256 sample grid, sample (i, j) at x = i - 128, y = j - 128): the mean of
-  the four tiles around the corner, then one 3 x 3 blur, except at corners that touch water or lava, so
-  shores keep their depth; plateau edges become slopes about two tiles wide. Rounded to 1/8 m (the
-  wire unit). The corners under a house footprint are then set to one level (their median), so a
-  building stands on flat ground;
+  the four tiles around the corner (rock counted as ground), then one 3 x 3 blur, except at corners
+  that touch water or lava, so shores keep their depth. Rounded to 1/8 m (the wire unit). Then the
+  rock: a corner all four of whose cells are rock is at H_PLATEAU, and so is every corner of a rock
+  cell that has no such corner (:func:`_rock_corners`). So the slope of a mass lies inside its own
+  outermost cells, starting at the blocking tiles' edge, and is steeper than any walking ground: the
+  3D client reads such a square as a wall (pyReborn ``pyreborn3d/collide.py`` ``cliff_under``). A line
+  one tile wide stands at full height with its slope on the cells beside it. The corners under a house
+  footprint are then set to one level (their median), so a building stands on flat ground;
 * materials per cell: rock on plateaus, sand on water, within one tile of water and on tile type 8
   (near water), dirt for swamp, lava and the configured path tile ids, grass elsewhere. Paths are
   grass unless ``path_tiles`` names tile ids (they are tileset specific: no default set);
@@ -53,7 +58,7 @@ from .derive_objects import Features
 from .tilemap import GRID_SQUARES, Window
 
 #: Bump when the output for the same input changes: it is part of the cache key.
-DERIVE_VERSION = 3
+DERIVE_VERSION = 5
 
 GROUND, WATER, LAVA, SWAMP, BLOCK, BORDER = range(6)
 CLASS_NAMES = ("ground", "water", "lava", "swamp", "block", "border")
@@ -63,16 +68,18 @@ TYPE_SWAMP = 6
 TYPE_NEAR_WATER = 8
 TYPE_WATER = 11
 TYPE_LAVA = 12
-TYPE_WALLS = (20, 21, 22)
 
 H_GROUND = 0.0
 H_WATER = -1.0
 H_LAVA = -0.5
-H_PLATEAU = 1.5
+H_PLATEAU = 2.5
 WATER_SURFACE = -0.25
 WATER_DEPTH = 2.0
 #: Tiles a water block reaches past its water tiles, over the sloping shore.
 WATER_MARGIN = 1
+#: Cells of rock round the map's edge where the sea goes on past it (:func:`_extend_sea`): two, so the
+#: ring is a mass whose slope lies inside it, starting at the map's edge.
+EDGE_RING = 2
 HEIGHT_STEP = 8.0
 
 MATERIALS = ("grass", "sand", "rock", "dirt", "stone")
@@ -122,10 +129,11 @@ class Derived:
     water_blocks: List[Tuple[int, int, int, int]]   # what the scene gets (grown, capped)
     spawn: Tuple[float, float]
     seconds: float = 0.0
-    plateau_cells: int = 0
+    plateau_cells: int = 0              # raised cells on the map (the rock ring past its edge not counted)
     notes: List[str] = field(default_factory=list)
     objects: List[derive_objects.ObjectSpec] = field(default_factory=list)
     object_report: Optional[derive_objects.Report] = None
+    edge_cells: int = 0                 # the rock ring past the map's edge (_extend_sea)
 
 
 def classify(tile_type: int) -> int:
@@ -135,7 +143,7 @@ def classify(tile_type: int) -> int:
         return LAVA
     if tile_type == TYPE_SWAMP:
         return SWAMP
-    if tile_type in TYPE_WALLS:
+    if tile_type in derive_objects.BLOCKING_TYPES:
         return BLOCK
     return GROUND
 
@@ -174,13 +182,15 @@ def _extend_sea(inp: DeriveInput, classes: List[List[int]]) -> None:
     is sea (water class, so lowered ground and a water block) instead of a bare green frame. A
     side where the gmap goes on past the window (more segments there) keeps its bare border: that
     is land the window just does not show. Cells in a window segment the gmap leaves empty are
-    never changed."""
+    never changed.
+
+    The map's own edge is a wall for a walker (off the map the 2D tiles are BLOCKING, the bridge's
+    rule): the first :data:`EDGE_RING` cells of sea past it are blocking rock, so the terrain shows
+    the 3D client where the edge is (it rises like any unexplained blocking tile)."""
     n = GRID_SQUARES
     w = inp.window
     size = coords.LEVEL_SIZE
-    ci0, cj_top = tilemap.tile_cell(w, w.gx0 * size, w.gy0 * size)     # the window's north-west cell
-    i0, i1 = ci0, ci0 + w.cols * size
-    j0, j1 = cj_top - w.rows * size + 1, cj_top + 1
+    i0, i1, j0, j1 = _window_cells(w)
     ext_x, ext_y = inp.extent
     west = w.gx0 > 0
     north = w.gy0 > 0                       # smaller gy is north
@@ -197,35 +207,56 @@ def _extend_sea(inp: DeriveInput, classes: List[List[int]]) -> None:
                 continue
             if (i < i0 and west) or (i >= i1 and east):
                 continue
-            row[i] = WATER
+            gap = max(i0 - i, i - (i1 - 1), j0 - j, j - (j1 - 1))      # cells past the window's edge
+            row[i] = BLOCK if gap <= EDGE_RING else WATER
 
 
-def _plateaus(classes: List[List[int]], explained: Optional[List[List[bool]]] = None) -> List[List[bool]]:
-    """Cells covered by a 3 x 3 square of blocking cells that no object explains."""
-    n = GRID_SQUARES
-    block = [[c == BLOCK and not (explained is not None and explained[j][i]) for i, c in enumerate(row)]
-             for j, row in enumerate(classes)]
-    # horizontal runs of three, then vertical runs of three
-    h = [[row[i] and row[i + 1] and row[i + 2] for i in range(n - 2)] for row in block]
-    core = [[h[j][i] and h[j + 1][i] and h[j + 2][i] for i in range(n - 2)] for j in range(n - 2)]
-    out = [[False] * n for _ in range(n)]
-    for j in range(n - 2):
-        crow = core[j]
-        for i in range(n - 2):
-            if crow[i]:
-                for dj in range(3):
-                    orow = out[j + dj]
-                    orow[i] = orow[i + 1] = orow[i + 2] = True
-    return out
+def _window_cells(w: Window) -> Tuple[int, int, int, int]:
+    """(i0, i1, j0, j1): the window's cells are columns i0 <= i < i1 and rows j0 <= j < j1."""
+    size = coords.LEVEL_SIZE
+    ci0, cj_top = tilemap.tile_cell(w, w.gx0 * size, w.gy0 * size)     # the window's north-west cell
+    return ci0, ci0 + w.cols * size, cj_top - w.rows * size + 1, cj_top + 1
 
 
-def _tile_heights(classes: List[List[int]], plateau: List[List[bool]]) -> List[List[float]]:
-    table = {WATER: H_WATER, LAVA: H_LAVA}
-    return [[H_PLATEAU if plateau[j][i] else table.get(c, H_GROUND) for i, c in enumerate(row)]
+def _raised(classes: List[List[int]], explained: Optional[List[List[bool]]] = None) -> List[List[bool]]:
+    """Cells of blocking tiles that no object explains: the 2D tiles stop a walker there, so the
+    terrain rises as rock (:func:`_corner_heights`)."""
+    return [[c == BLOCK and not (explained is not None and explained[j][i]) for i, c in enumerate(row)]
             for j, row in enumerate(classes)]
 
 
-def _corner_heights(tiles: List[List[float]], classes: List[List[int]]) -> List[List[float]]:
+def _tile_heights(classes: List[List[int]]) -> List[List[float]]:
+    """Tile heights before the rock rises: raised cells count as ground here."""
+    table = {WATER: H_WATER, LAVA: H_LAVA}
+    return [[table.get(c, H_GROUND) for c in row] for row in classes]
+
+
+def _rock_corners(raised: List[List[bool]]) -> List[List[bool]]:
+    """Corners that stand at H_PLATEAU: those all four of whose cells are raised, and every corner of a
+    raised cell that has no such corner (a line one tile wide). So a mass's outermost raised cells
+    are the slope, which starts at the blocking tiles' edge, and a thin line stands at full height on
+    its own tiles with its slope in the cells beside it."""
+    n = GRID_SQUARES
+
+    def cell(i: int, j: int) -> bool:
+        return 0 <= i < n and 0 <= j < n and raised[j][i]
+    # corner (i, j) is the lower-left corner of cell (i, j): it touches cells (i-1..i, j-1..j)
+    full = [[cell(i - 1, j - 1) and cell(i, j - 1) and cell(i - 1, j) and cell(i, j) for i in range(n)]
+            for j in range(n)]
+    out = [row[:] for row in full]
+    for j in range(n):
+        for i in range(n):
+            if not raised[j][i]:
+                continue
+            corners = [(i + di, j + dj) for dj in (0, 1) for di in (0, 1) if i + di < n and j + dj < n]
+            if not any(full[cj][ci] for ci, cj in corners):
+                for ci, cj in corners:
+                    out[cj][ci] = True
+    return out
+
+
+def _corner_heights(tiles: List[List[float]], classes: List[List[int]],
+                    raised: Optional[List[List[bool]]] = None) -> List[List[float]]:
     n = GRID_SQUARES
     last = n - 1
     # corner (i, j) is the lower-left corner of cell (i, j): it touches cells (i-1..i, j-1..j)
@@ -245,12 +276,14 @@ def _corner_heights(tiles: List[List[float]], classes: List[List[int]]) -> List[
                             wet[j + dj][i + di] = True
     # separable 3 x 3 blur, edges clamped
     horiz = [[(row[max(i - 1, 0)] + row[i] + row[min(i + 1, last)]) / 3.0 for i in range(n)] for row in raw]
+    rock = _rock_corners(raised) if raised is not None else None
     out: List[List[float]] = []
     for j in range(n):
         up, mid, dn = horiz[max(j - 1, 0)], horiz[j], horiz[min(j + 1, last)]
         w = wet[j]
         r = raw[j]
-        out.append([round(r[i] * HEIGHT_STEP) / HEIGHT_STEP if w[i]
+        out.append([H_PLATEAU if rock is not None and rock[j][i]
+                    else round(r[i] * HEIGHT_STEP) / HEIGHT_STEP if w[i]
                     else round((up[i] + mid[i] + dn[i]) / 3.0 * HEIGHT_STEP) / HEIGHT_STEP
                     for i in range(n)])
     return out
@@ -388,11 +421,26 @@ def derive(inp: DeriveInput) -> Derived:
             ci, cj = tilemap.tile_cell(inp.window, wx, wy)
             if 0 <= ci < GRID_SQUARES and 0 <= cj < GRID_SQUARES:
                 explained[cj][ci] = True
-    plateau = _plateaus(classes, explained)
-    tile_h = _tile_heights(classes, plateau)
-    heights = _corner_heights(tile_h, classes)
+    plateau = _raised(classes, explained)
+    tile_h = _tile_heights(classes)
+    heights = _corner_heights(tile_h, classes, plateau)
+    objects: List[derive_objects.ObjectSpec] = []
     if rec is not None:
         _flatten_footprints(heights, inp.window, rec.footprints)
+        # objects dropped for standing on a slope leave their tiles to the terrain, which rises there
+        from .config3d import ground_height
+        objects = derive_objects.drop_sloped(rec.objects, lambda x, y: ground_height(heights, 1, x, y), rec.report)
+        kept_ids = {id(o) for o in objects}
+        gone = [o for o in rec.objects if id(o) not in kept_ids]
+        if any(o.tiles for o in gone) and explained is not None:
+            for o in gone:
+                for wx, wy in o.tiles:
+                    ci, cj = tilemap.tile_cell(inp.window, wx, wy)
+                    if 0 <= ci < GRID_SQUARES and 0 <= cj < GRID_SQUARES:
+                        explained[cj][ci] = False
+            plateau = _raised(classes, explained)
+            heights = _corner_heights(tile_h, classes, plateau)
+            _flatten_footprints(heights, inp.window, rec.footprints)
     materials = _materials(classes, plateau, near, pathy)
     water_mask = [[c == WATER for c in row] for row in classes]
     rects = merge_rectangles(water_mask)
@@ -403,16 +451,14 @@ def derive(inp: DeriveInput) -> Derived:
     else:
         spawn = (0.0, 0.0)
         notes.append("the start position is not in the window: spawn at the window centre")
-    objects = rec.objects if rec is not None else []
-    if rec is not None:
-        from .config3d import ground_height
-        objects = derive_objects.drop_sloped(objects, lambda x, y: ground_height(heights, 1, x, y), rec.report)
     if rec is not None and rec.report.dropped:
         notes.append("objects over the cap of %d: dropped %s" % (
             derive_objects.MAX_DERIVED_OBJECTS, ", ".join("%d %s" % (v, k) for k, v in rec.report.dropped.items())))
+    i0, i1, j0, j1 = _window_cells(inp.window)
+    on_map = sum(sum(row[max(i0, 0):max(i1, 0)]) for row in plateau[max(j0, 0):max(j1, 0)])
     return Derived(inp.window, classes, heights, materials, rects, blocks, spawn,
-                   time.perf_counter() - t0, sum(map(sum, plateau)), notes, objects,
-                   rec.report if rec is not None else None)
+                   time.perf_counter() - t0, on_map, notes, objects,
+                   rec.report if rec is not None else None, edge_cells=sum(map(sum, plateau)) - on_map)
 
 
 def to_world_dict(d: Derived) -> Dict[str, Any]:

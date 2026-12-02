@@ -46,17 +46,21 @@ arrives on are those of an ordinary player. Its own client may not warp it withi
 The server can still move it (a staff warp, a script's ``setlevel2``, a jail): the bridge keeps the
 (level, x, y) it applied last, and a body found elsewhere was moved by the server. Inside the
 window the bridge adopts that spot (the 3D player is corrected there with the message the speed
-clamp sends); off the window or the gmap the presence ends.
+clamp sends, and reports written before the client saw it are refused: ``World3D.hold_move``); off the
+window or the gmap the presence ends.
 
-Collision. After the speed and box clamp, :meth:`Bridge.collide` walks the step in
-:data:`COLLISION_STEP_M` samples (finer than a tile, so a one-tile wall cannot be skipped) and
-stops at the last sample whose 2D collision box (32 x 32 px at the sprite origin + (8, 16),
-``Player::getCollisionBoundingBox``) touches no blocking tile, read through
+Collision. After the speed and box clamp, :meth:`Bridge.collide` walks the step's x part, then its
+y part (an axis-separated slide), each in :data:`COLLISION_STEP_M` samples (finer than a tile, so a
+one-tile wall cannot be skipped), and stops a part flush against the first sample whose 2D collision
+box (32 x 32 px at the sprite origin + (8, 16),
+``Player::getCollisionBoundingBox``) touches a blocking tile, read through
 ``collision.TileProbe`` (``Level::getTileTypeAt``: off the map or a missing segment is BLOCKING).
 Blocking is the reference client's walk rule, types >= 20 and type 4 (pyReborn
 ``tiletypes.type_is_blocking``, TServerLevel.cpp:742). Water (11) and lava (12) do not block: 2D
-players swim there. A position that is already blocked (a spawn inside a wall) may move anywhere.
-The correction goes back to the client as the speed clamp's does.
+players swim there. A box that already touches blocking tiles (a spawn, a server or script move against a
+wall) never follows the client's step: the server puts it at the nearest free spot (:meth:`Bridge.free_spot`)
+or, with none within reach, keeps it where it is. The correction goes back to the client as the speed
+clamp's does.
 
 Presence rules. A linked player is a presence only while the bridge drives its body: from the
 tick that adopts it on a window segment of the gmap until it leaves the window or the gmap, or the
@@ -134,6 +138,18 @@ BOX_X, BOX_Y, BOX_W, BOX_H = 8, 16, 32, 32
 BLOCKING_TYPES: FrozenSet[int] = frozenset({4} | set(range(20, 256)))
 #: Sample spacing along a 3D step, metres (= tiles).
 COLLISION_STEP_M = 0.25
+#: Halvings that find the contact after the last free sample: 0.25 m / 2**6, about 4 mm.
+CONTACT_ITERATIONS = 6
+#: A box on blocking tiles is moved by the server to the nearest free spot (Bridge.free_spot): candidates on
+#: an ESCAPE_STEP_M grid within ESCAPE_RADIUS_M (8 tiles), nearest first, ties to the smaller y offset then
+#: the smaller x offset. At most 2 * 32 + 1 squared = 4225 box tests per search.
+ESCAPE_STEP_M = 0.25
+ESCAPE_RADIUS_M = 8.0
+_ESCAPE_OFFSETS = sorted(((i * ESCAPE_STEP_M, j * ESCAPE_STEP_M)
+                          for i in range(-32, 33) for j in range(-32, 33)
+                          if (i * i + j * j) * ESCAPE_STEP_M ** 2 <= ESCAPE_RADIUS_M ** 2),
+                         key=lambda d: (d[0] * d[0] + d[1] * d[1], d[1], d[0]))
+MAX_ESCAPE_CACHE = 1024
 #: Fewest seconds between two prop bodies for one 3D player (a 2D client's movement tick).
 PRESENCE_SEND_INTERVAL_S = 0.05
 #: Degrees the heading may pass a quadrant's edge before the 2D direction turns.
@@ -186,6 +202,7 @@ class BridgeStats:
     presence_adopted: int = 0     # 3D player moved to its 2D spot (link, return to the gmap)
     server_moves: int = 0         # of them, because the server moved the 2D body
     moves_blocked: int = 0
+    escape_searches: int = 0      # free_spot searches run (a stuck mover's repeats are cached)
     errors: int = 0
 
 
@@ -273,6 +290,9 @@ class Bridge:
         self.next_reconcile = float("-inf")
         self.max_proxies = max(0, int(getattr(server.config, "max_players", 0) or 0))
         self.stats = BridgeStats()
+        #: Per mover: ((spot, tiles fingerprint), free spot or None) of its last free_spot search.
+        self._escapes: Dict[Any, Tuple[Tuple[Any, int], Optional[Tuple[float, float, float]]]] = {}
+        self._stuck_logged: Set[Any] = set()
         terrain = world3d.scene.terrain
         self._heights = terrain.heights if terrain is not None else None
         self._square = terrain.square_size if terrain is not None else 1
@@ -337,6 +357,8 @@ class Bridge:
 
     def on_detach(self, session: "Session3D") -> None:
         player = session.player
+        self._escapes.pop(player.id, None)
+        self._stuck_logged.discard(player.id)
         st = self.presences.get(player.id)
         if st is not None and st.session is session:
             del self.presences[player.id]
@@ -400,41 +422,134 @@ class Bridge:
         return TileProbe(self.server, level), info[1], info[2]
 
     def _box_blocked(self, probe: Tuple[TileProbe, int, int], x: float, y: float) -> bool:
+        return bool(self._box_tiles(probe, x, y, first=True))
+
+    def _box_tiles(self, probe: Tuple[TileProbe, int, int], x: float, y: float,
+                   first: bool = False) -> Set[Tuple[int, int]]:
+        """The blocking tiles (anchor-level coordinates) the box at (x, y) touches; with ``first``, at most one."""
         tp, ax, ay = probe
         wx, wy = tilemap.to_world(self.window, x, y)
         # The box's tiles, floored (a box reaching past the map's top or left edge touches the
         # BLOCKING tiles there; the reference's truncating probe would read tile 0 instead).
         x0 = (wx - FOOT_X) * 16 + BOX_X - ax * coords.LEVEL_SIZE * 16
         y0 = (wy - FOOT_Y) * 16 + BOX_Y - ay * coords.LEVEL_SIZE * 16
+        out: Set[Tuple[int, int]] = set()
         for ty in range(int(math.floor(y0 / 16)), int(math.floor((y0 + BOX_H - 1) / 16)) + 1):
             for tx in range(int(math.floor(x0 / 16)), int(math.floor((x0 + BOX_W - 1) / 16)) + 1):
                 if tp.tile_type(tx, ty) in BLOCKING_TYPES:
-                    return True
-        return False
+                    out.add((tx, ty))
+                    if first:
+                        return out
+        return out
 
     def blocked(self, x: float, y: float) -> bool:
         probe = self._probe()
         return probe is not None and self._box_blocked(probe, x, y)
 
-    def collide(self, old: Tuple[float, float, float], new: Tuple[float, float, float]) -> Tuple[float, float, float]:
-        """``new``, or the last free sample of the step from ``old`` (module docstring)."""
+    def collide(self, old: Tuple[float, float, float], new: Tuple[float, float, float],
+                mover: Any = None) -> Tuple[float, float, float]:
+        """``new``, or where the step from ``old`` stops against the tiles (module docstring).
+
+        A box already on blocking tiles at ``old`` does not follow the step in any direction: the server
+        puts it at the nearest free spot (:meth:`free_spot`, cached per ``mover``), or keeps it where it is
+        when there is none.
+
+        Axis-separated slide, x first: the step's x part is walked from ``old``, then its y part from
+        where that stopped, each in COLLISION_STEP_M samples, and a blocked part stops flush against
+        the blocker (CONTACT_ITERATIONS halvings after the last free sample). So pushing diagonally
+        into a wall keeps the part along it, the result never lies farther along either axis than
+        ``new`` (the speed clamp still holds) and the mover passes no blocking tile. The 3D client
+        predicts with the same rule (pyReborn ``pyreborn3d/collide.py`` ``slide``)."""
         dx, dy = new[0] - old[0], new[1] - old[1]
-        dist = math.hypot(dx, dy)
-        if dist == 0.0:
+        if dx == 0.0 and dy == 0.0:
             return new
         probe = self._probe()
-        if probe is None or self._box_blocked(probe, old[0], old[1]):
+        if probe is None:
             return new
-        n = max(1, int(math.ceil(dist / COLLISION_STEP_M)))
-        last = old
+        if self._box_blocked(probe, old[0], old[1]):
+            self.stats.moves_blocked += 1
+            spot = self.free_spot(old, mover)
+            return spot if spot is not None else old
+        x = self._reach(probe, old[0], old[1], new[0], True)
+        y = self._reach(probe, x, old[1], new[1], False)
+        if x == new[0] and y == new[1]:
+            return new
+        self.stats.moves_blocked += 1
+        done = abs(x - old[0]) + abs(y - old[1])
+        t = done / (abs(dx) + abs(dy))
+        return (x, y, old[2] + (new[2] - old[2]) * t)
+
+    def free_spot(self, at: Tuple[float, float, float], mover: Any = None) -> Optional[Tuple[float, float, float]]:
+        """The nearest spot to ``at`` where the box touches no blocking tile, None when there is none within
+        ESCAPE_RADIUS_M. Candidates lie on an ESCAPE_STEP_M grid round ``at``, nearest first, ties to the
+        smaller y offset, then the smaller x offset (_ESCAPE_OFFSETS), so the answer depends on the tiles
+        alone, never on which way the client pushes. Per ``mover`` the answer is kept while ``at`` and the
+        tiles round it are unchanged, so a stuck mover's flood of reports costs one search."""
+        probe = self._probe()
+        if probe is None:
+            return None
+        seen = self._tiles_round(probe, at)
+        if mover is not None:
+            hit = self._escapes.get(mover)
+            if hit is not None and hit[0] == (at, seen):
+                return hit[1]
+        self.stats.escape_searches += 1
+        h = self.world3d.definition.half_extent
+        spot = None
+        for dx, dy in _ESCAPE_OFFSETS:
+            x, y = at[0] + dx, at[1] + dy
+            if abs(x) <= h and abs(y) <= h and not self._box_blocked(probe, x, y):
+                spot = (x, y, self.ground(x, y))
+                break
+        if spot is None and mover not in self._stuck_logged:
+            self._stuck_logged.add(mover)
+            logger.info("3D cross-play: a mover at %.2f, %.2f has no free spot within %.0f m; it stays",
+                        at[0], at[1], ESCAPE_RADIUS_M)
+        if mover is not None:
+            if len(self._escapes) >= MAX_ESCAPE_CACHE and mover not in self._escapes:
+                self._escapes.pop(next(iter(self._escapes)))
+            self._escapes[mover] = ((at, seen), spot)
+        return spot
+
+    def _tiles_round(self, probe: Tuple[TileProbe, int, int], at: Tuple[float, float, float]) -> int:
+        """A fingerprint of the tile types within the search radius of ``at`` (one read per tile)."""
+        tp, ax, ay = probe
+        wx, wy = tilemap.to_world(self.window, at[0], at[1])
+        tx0 = int(math.floor(wx)) - ax * coords.LEVEL_SIZE
+        ty0 = int(math.floor(wy)) - ay * coords.LEVEL_SIZE
+        r = int(math.ceil(ESCAPE_RADIUS_M)) + 2
+        return hash(tuple(tp.tile_type(tx, ty) for ty in range(ty0 - r, ty0 + r + 1)
+                          for tx in range(tx0 - r, tx0 + r + 1)))
+
+    def _reach(self, probe: Tuple[TileProbe, int, int], x: float, y: float, end: float, along_x: bool) -> float:
+        """How far a box at (x, y) gets along one axis toward ``end``: the moved coordinate (``end`` when free)."""
+        start = x if along_x else y
+        d = end - start
+        if d == 0.0:
+            return start
+        n = max(1, int(math.ceil(abs(d) / COLLISION_STEP_M)))
+
+        def free(t: float) -> bool:
+            c = start + d * t
+            return not (self._box_blocked(probe, c, y) if along_x else self._box_blocked(probe, x, c))
+        lo = 0.0
         for i in range(1, n + 1):
-            t = i / n
-            p = new if i == n else (old[0] + dx * t, old[1] + dy * t, old[2] + (new[2] - old[2]) * t)
-            if self._box_blocked(probe, p[0], p[1]):
-                self.stats.moves_blocked += 1
-                return last
-            last = p
-        return new
+            hi = i / n
+            if free(hi):
+                lo = hi
+                continue
+            for _ in range(CONTACT_ITERATIONS):
+                mid = (lo + hi) / 2.0
+                if free(mid):
+                    lo = mid
+                else:
+                    hi = mid
+            # The box is tested on the 1/16 grid, so the last free spot lies up to half a step past the tile's
+            # edge; stop that half step back, on or before the edge itself, where the 3D client's exact boxes
+            # (pyReborn ``pyreborn3d/collide.py``) stop it too.
+            back = 0.5 / tilemap.QUANTUM / abs(d)
+            return start + d * max(lo - back, 0.0)
+        return end
 
     # -- the per-tick work -----------------------------------------------------------------------
 
@@ -532,9 +647,13 @@ class Bridge:
         if point is None:
             return False
         pos = (point[0], point[1], self.ground(point[0], point[1]))
+        if self.blocked(pos[0], pos[1]):
+            # a server or script move (or the spawn) put the box on blocking tiles: the server frees it
+            pos = self.free_spot(pos, player.id) or pos
         angle = math.radians(DIRECTION_HEADING[int(getattr(player, "direction", 2)) % 4])
         session.position, session.axis, session.angle = pos, (0.0, 0.0, 1.0), angle
         session.link.update_player(position=pos, axis=(0.0, 0.0, 1.0), angle=angle)
+        self.world3d.hold_move(session, now)
         session.version += 1
         st.last_origin, st.last_at = self.origin_for(pos[0], pos[1]), now
         st.walk_until = float("-inf")

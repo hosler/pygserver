@@ -1,4 +1,5 @@
 """Scene objects recognised in the 2D tiles of a derived 3D world (world3d/derive_objects.py)."""
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -58,10 +59,12 @@ def test_a_compact_blocking_mass_away_from_the_water_is_a_house_and_is_not_a_pla
     h = houses[0]
     assert h.shape in do.HOUSE_SHAPES
     assert h.footprint == (20, 20, 8, 6)
-    assert h.scale[0] == pytest.approx(8 / 6.0) and h.scale[1] == pytest.approx(6 / 5.0)
+    lo, hi = do.shape_bounds(h.shape)                       # fitted: its box is exactly the footprint
+    assert h.scale[0] == pytest.approx(8 / (hi[0] - lo[0])) and h.scale[1] == pytest.approx(6 / (hi[1] - lo[1]))
     assert d.plateau_cells == 0
-    # the centre of the footprint in 3D: east of the origin, south of it is -y
-    assert (h.x, h.y) == (24.0 - ORIGIN[0], -(23.0 - ORIGIN[1]))
+    # the middle of its box is the centre of the footprint in 3D: east of the origin, south of it is -y
+    mid = (h.x + h.scale[0] * (lo[0] + hi[0]) / 2, h.y + h.scale[1] * (lo[1] + hi[1]) / 2)
+    assert mid == pytest.approx((24.0 - ORIGIN[0], -(23.0 - ORIGIN[1])))
 
 
 def test_the_ground_under_a_house_is_one_level_and_the_house_stands_on_it():
@@ -118,7 +121,9 @@ def test_the_reference_lift_patterns_are_bushes_boulders_and_vases_and_a_row_of_
     blocks = [(10, 10, 6, 2), (30, 30, 2, 2), (40, 30, 2, 2)]
     rec = recognise(seg(blocks=blocks, ids=ids))
     bushes, rocks, vases = of(rec, "bush"), of(rec, "boulder"), of(rec, "vase")
-    assert len(bushes) == 1 and bushes[0].scale[0] == pytest.approx(1.5 * 3)
+    lo, hi = do.shape_bounds("bush.3ds")
+    # one hedge, fitted so the shape's box is exactly its six tiles
+    assert len(bushes) == 1 and bushes[0].scale[0] == pytest.approx(6.0 / (hi[0] - lo[0]))
     assert len(rocks) == 1 and len(vases) == 1
     assert not of(rec, "house") and rec.report.unexplained == 0
 
@@ -130,7 +135,9 @@ def test_a_big_tree_stamp_is_one_tree_even_when_its_first_row_is_overwritten():
         ids[(20 + dx, 10)] = 0x0c0
     rec = recognise(seg(blocks=[(20, 10, 6, 10)], ids=ids))
     trees = of(rec, "tree")
-    assert len(trees) == 1 and trees[0].shape == "tree.3ds"
+    # one stamp, found once; its 6 x 10 blocking tiles are covered by two trees of 6 x 5 each
+    assert [t.name for t in trees] == ["Tree 20,10", "Tree 20,10/1"] and {t.shape for t in trees} == {"tree.3ds"}
+    assert sorted(len(t.tiles) for t in trees) == [30, 30] and not (trees[0].tiles & trees[1].tiles)
     assert not of(rec, "house") and rec.report.cells["tree"] == 60
 
 
@@ -282,28 +289,46 @@ def test_the_funtimes_village_gets_houses_trees_doors_signs_chests_within_the_ca
 
 
 def test_a_small_object_on_a_cliff_slope_is_dropped_and_one_on_flat_ground_is_kept():
+    # the original fixture: a blocker beside a cliff near the water, and one on open ground
     s = seg(blocks=[(29, 18, 3, 10), (28, 22, 1, 1), (10, 40, 1, 1)], water=[(33, 10, 10, 30)])
     d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): s}))
-    assert d.object_report.sloped == {"blocker": 1}
-    assert [o.kind for o in d.objects] == ["blocker"] and d.objects[0].name == "Block 10,40"
-    assert d.object_report.kept["blocker"] == 1 and d.object_report.dropped == {}
+    # the cliff's slope now lies inside its own tiles, so the ground beside it is level: nothing is on a slope
+    assert d.object_report.sloped == {}
+    assert sorted(o.name for o in d.objects) == ["Block 10,40", "Block 28,22"]
+    assert d.object_report.kept["blocker"] == 2 and d.object_report.dropped == {}
     # every object left stands on ground that is level under its extent
     ground = lambda x, y: ground_height(d.heights, 1, x, y)
     for o in d.objects:
         assert abs(ground(o.x - 0.4, o.y) - ground(o.x + 0.4, o.y)) <= do.MAX_SLOPE_SPREAD
 
 
-def test_the_doorway_is_not_part_of_the_house_behind_it():
+def test_a_small_object_on_a_shore_slope_is_dropped_its_tiles_turn_to_rock_and_one_on_flat_ground_is_kept():
+    ids = {(31, 22): 0x002, (31, 23): 0x012, (32, 22): 0x003, (32, 23): 0x013}    # a bush at the water's edge
+    s = seg(blocks=[(31, 22, 2, 2), (10, 40, 1, 1)], water=[(33, 10, 10, 30)], ids=ids)
+    d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): s}))
+    assert d.object_report.sloped == {"bush": 1}
+    assert [o.kind for o in d.objects] == ["blocker"] and d.objects[0].name == "Block 10,40"
+    assert d.object_report.kept["blocker"] == 1 and d.object_report.dropped == {}
+    # every object left stands on ground that is level under its extent
+    ground = lambda x, y: ground_height(d.heights, 1, x, y)
+    for o in d.objects:
+        assert abs(ground(o.x - 0.4, o.y) - ground(o.x + 0.4, o.y)) <= do.MAX_SLOPE_SPREAD
+    # no object stands on the bush's tiles any more: they rise as rock, a wall for the 3D walker
+    ci, cj = tilemap.tile_cell(d.window, 31, 22)
+    assert max(d.heights[cj + dj][ci + di] for di in (0, 1) for dj in (0, 1)) == derive.H_PLATEAU
+
+
+def test_a_blocking_doorway_is_covered_by_a_post_cluster_and_the_house_ends_above_it():
     feats = do.Features(links=[do.LinkFeature(23, 25, 2, 1, "inside.nw", "30", "40")])
     rec = recognise(seg(blocks=[(20, 20, 8, 6)]), feats)          # the door row is the building's last row
     house, = of(rec, "house")
     assert house.footprint == (20, 20, 8, 5)                     # the house ends above the marker row
     door, = of(rec, "door")
-    assert door.y < house.y                                      # and the marker is south of it (3D -y)
+    assert door.y < house.y and door.footprint == (23, 25, 2, 1)  # the marker stays on the link (3D -y)
+    # the row's other blocking tiles are house trim, and every one of them is under a fitted box
+    covered = set().union(*(o.tiles for o in of(rec, "blocker") + of(rec, "house")))
+    assert {(x, 25) for x in range(20, 28)} <= covered and door.tiles <= covered
     assert rec.report.cells["door"] == 2 and rec.report.unexplained == 0
-
-
-# -- recognition polish: ledges, door markers, fences -----------------------------------------------------------
 
 
 def _shore_with_mass(mass_y):
@@ -373,7 +398,9 @@ def test_two_rows_of_the_same_span_are_one_wall_two_tiles_thick():
     # an L whose long arm is one tile wide: not a dense strip, so it is cut into runs
     rec = recognise(seg(blocks=[(10, 10, 6, 2), (15, 12, 1, 6)]))
     assert not of(rec, "blocker") and not of(rec, "house")
-    assert sorted(w.scale[1] for w in of(rec, "wall")) == [1.25, 2.5]
+    lo, hi = do.shape_bounds("wall.3ds")
+    thick = min(hi[1], -lo[1])                                   # each wall's box covers its one or two rows
+    assert sorted(w.scale[1] for w in of(rec, "wall")) == pytest.approx([0.5 / thick, 1.0 / thick])
     assert rec.report.cells["wall"] == 18 and rec.report.unexplained == 0
 
 
@@ -381,3 +408,80 @@ def test_the_report_counts_inland_cliff_tiles_and_dropped_doors():
     rec = recognise(_shore_with_mass(18))
     lines = "\n".join(rec.report.lines())
     assert "door markers dropped" in lines and "inland cliff tiles" in lines
+
+
+# -- collidable boxes are the blocking tiles, no more and no less ---------------------------------------------
+
+
+def boxes_against_tiles(window, objects, is_blocking):
+    """(walkable tiles some box covers, blocking tiles an object explains that no box covers), in world tiles.
+
+    A box is the shape's bounding box under the object's scale and quarter turn, as the 3D client builds it."""
+    over, cells = set(), set()
+    for o in objects:
+        b = do.shape_bounds(o.shape)
+        if b is None or o.kind == "door":                       # a door pad is flat: never an obstacle
+            continue
+        lo, hi = b
+        sx, sy = o.scale[0], o.scale[1]
+        hx = ((lo[0] * sx, hi[0] * sx))
+        hy = ((lo[1] * sy, hi[1] * sy))
+        if abs(math.sin(o.angle)) > 0.5:                        # +x turns to -y, +y to +x
+            hx, hy = hy, (-hx[1], -hx[0])
+        x0, x1, y0, y1 = o.x + hx[0], o.x + hx[1], o.y + hy[0], o.y + hy[1]
+        wx0, wy1 = tilemap.to_world(window, x0, y0)
+        wx1, wy0 = tilemap.to_world(window, x1, y1)
+        for ty in range(int(math.floor(wy0 + 1e-4)), int(math.ceil(wy1 - 1e-4))):
+            for tx in range(int(math.floor(wx0 + 1e-4)), int(math.ceil(wx1 - 1e-4))):
+                cells.add((tx, ty))
+                if not is_blocking(tx, ty):
+                    over.add((tx, ty))
+    missed = {t for o in objects for t in o.tiles} - cells
+    return over, missed
+
+
+def test_no_box_covers_a_walkable_tile_and_every_explained_blocking_tile_is_under_one():
+    # two houses with a one-tile gap between them (a doorway in 2D), trim along their fronts on both sides of the
+    # gap, a door link on the gap, a tree stamp with a ragged edge and a hedge
+    ids = {}
+    stamp(ids, 40, 30, 0x009, 6, 10)
+    for k, x in enumerate((10, 12)):
+        ids.update({(x, 50): 0x002, (x, 51): 0x012, (x + 1, 50): 0x003, (x + 1, 51): 0x013})
+    blocks = [(10, 10, 6, 5), (17, 10, 6, 5), (10, 15, 6, 1), (17, 15, 4, 1), (40, 30, 6, 10), (10, 50, 4, 2)]
+    s = seg(blocks=blocks, ids=ids)
+    for x in range(40, 43):                                    # the stamp's last row partly walkable
+        s.types[39 * 64 + x] = 0
+    feats = do.Features(links=[do.LinkFeature(16, 14, 1, 2, "inside.nw", "30", "40")])
+    rec = recognise(s, feats)
+    window = Window(0, 0, 1, 1)
+    over, missed = boxes_against_tiles(window, rec.objects, lambda x, y: s.types[y * 64 + x] in do.BLOCKING_TYPES)
+    assert over == set() and missed == set()
+    assert of(rec, "house") and of(rec, "tree") and of(rec, "bush")
+
+
+def test_the_funtimes_gmap_has_no_box_over_a_walkable_tile():
+    from pygserver.config import ServerConfig as Config
+    from .test_world3d_derive import FUNTIMES
+    if not FUNTIMES.is_dir():
+        pytest.skip("no funtimes world")
+    config = Config.from_server_dir(str(FUNTIMES))
+    config.enable3d, config.world3dsource = True, "gmap:chicken"
+    world = World(SimpleNamespace(config=config))
+    plan = derive.plan_for(config, world)
+    inp = derive.load_input(plan, config, world)
+    d = derive.derive(inp)
+
+    def blocking(tx, ty):
+        segment = inp.segments.get((tx // 64, ty // 64))
+        return segment is None or segment.types[(ty % 64) * 64 + tx % 64] in do.BLOCKING_TYPES
+    over, missed = boxes_against_tiles(inp.window, d.objects, blocking)
+    # the one exception: a chest standing on walkable tiles keeps its own (sub-two-tile) box
+    loose = [o for o in d.objects if o.kind == "chest" and not o.tiles]
+    expected, _ = boxes_against_tiles(inp.window, loose, blocking)
+    assert loose and over == expected and all(o.kind == "chest" for o in loose)
+    assert len(expected) <= 4 * len(loose)
+
+    def rock(t):                                                # a cover dropped for a slope left its tiles to the rock
+        i, j = tilemap.tile_cell(inp.window, *t)
+        return max(d.heights[j + dj][i + di] for di in (0, 1) for dj in (0, 1)) == derive.H_PLATEAU
+    assert {t for t in missed if not rock(t)} == set() and len(d.objects) <= do.MAX_DERIVED_OBJECTS

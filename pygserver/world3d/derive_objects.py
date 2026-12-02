@@ -12,7 +12,7 @@ What is recognised, in priority order (the order a 900 object cap drops from the
    not part of the building behind it, so the house ends at the marker.
 2. ``sign``: each level sign, a post whose name (the client's floating label) is the sign's first line.
 3. ``chest``: each level chest (two tiles square in the 2D client, pyReborn ``game/render_objects.py``).
-4. ``house``: a building. Blocking tiles (types 20, 21, 22) that no pattern explains and that are not a
+4. ``house``: a building. Blocking tiles (:data:`BLOCKING_TYPES`) that no pattern explains and that are not a
    shore cliff are cut into rectangles of at least 3 x 3 tiles, largest first (a "maximal rectangle"
    pass per connected mass); a rectangle longer than 12 tiles is cut into equal parts, so a long hall
    is a row of houses. The house shape is picked from four by a hash of its position and scaled to
@@ -43,6 +43,13 @@ that house's wall, so none floats in a gap; a doorway with no building near it i
 Blocking tiles within :data:`SHORE` tiles of water or the map's edge are the natural cliffs: no object,
 and the terrain derive keeps them as plateaus. Every blocking tile an object takes is "explained" and
 is not raised as a plateau (that is what made houses into rock mounds).
+
+Each object keeps the blocking tiles it explains (``ObjectSpec.tiles``), and :func:`_cover_tiles` makes
+the collidable boxes equal those tiles, because the 3D client collides with shapes' bounding boxes and the
+server with the 2D tiles: every kind in :data:`FITTED_KINDS` is fitted exactly to a rectangle of its own
+tiles (a house to its footprint; houses take their trim within :data:`TRIM_REACH`), and the explained
+tiles no box covers get post clusters fitted to rectangles of them (``Cover x,y``). Tiles of an object
+that is dropped (the cap, a slope) are no longer explained: the terrain raises them.
 """
 from __future__ import annotations
 
@@ -62,7 +69,9 @@ MAX_DERIVED_OBJECTS = 900
 #: Kinds in priority order: the cap keeps from the front.
 KINDS = ("door", "sign", "chest", "house", "tree", "boulder", "bush", "vase", "wall", "blocker")
 
-BLOCKING_TYPES = (20, 21, 22)
+#: Tile types a 2D walker cannot enter: the reference client's rule, the cross-play bridge's
+#: (``bridge.BLOCKING_TYPES``): type 4 and every type from 20 up.
+BLOCKING_TYPES = frozenset({4} | set(range(20, 256)))
 TYPE_WATER = 11
 TYPE_LAVA = 12
 #: Blocking tiles this close (Chebyshev) to water, lava or a missing segment are natural cliff.
@@ -75,6 +84,8 @@ HOUSE_MAX_CLIFF = 0.3
 #: A door marker farther than this from every house (tiles, Chebyshev gap) is dropped; nearer ones move flush to the wall.
 DOOR_ATTACH_TILES = 2
 MIN_HOUSE = 3
+#: A blocking tile along a house's edge (eaves, steps, trim) within this many tiles of it is part of the house.
+TRIM_REACH = 2
 MAX_HOUSE_SIDE = 12
 NAME_MAX = 64
 SIGN_LABEL_MAX = 40
@@ -149,10 +160,13 @@ class ObjectSpec:
     scale: Tuple[float, float, float]
     angle: float = 0.0              # radians about +z
     footprint: Optional[Tuple[int, int, int, int]] = None      # world tiles (wx0, wy0, w, h), for the flatten
+    #: The blocking world tiles this object explains (not written to the world file).
+    tiles: Set[Tuple[int, int]] = field(default_factory=set)
 
     def as_dict(self) -> dict:
-        d = {"name": self.name, "shape": self.shape, "position": [round(self.x, 3), round(self.y, 3), self.z],
-             "scale": [round(v, 3) for v in self.scale], "ground": True}
+        # five places: a fitted box (_fit) ends on a tile edge, and 1 mm off it is a body stopped short or let in
+        d = {"name": self.name, "shape": self.shape, "position": [round(self.x, 5), round(self.y, 5), self.z],
+             "scale": [round(v, 5) for v in self.scale], "ground": True}
         if self.angle:
             d["rotation"] = [0, 0, 1, round(self.angle, 5)]
         return d
@@ -412,19 +426,23 @@ class _Collector:
         self.names.add(name.lower())
         return name
 
-    def take(self, kind: str, tiles: Iterable[Tuple[int, int]]) -> None:
+    def take(self, kind: str, tiles: Iterable[Tuple[int, int]], owner: Optional[ObjectSpec] = None) -> None:
+        """Mark the blocking ``tiles`` explained by ``kind``; with ``owner``, that object's own tiles."""
         g = self.grid
         for tx, ty in tiles:
             if g.inside(tx, ty) and g.block[ty][tx]:
                 self.explained.add((tx, ty))
                 self.cells[kind] += 1
+                if owner is not None:
+                    owner.tiles.add(g.world(tx, ty))
 
     def add(self, kind: str, name: str, centre: Tuple[float, float], scale: Tuple[float, float, float],
             shape: Optional[str] = None, z: float = 0.0, angle: float = 0.0,
-            footprint: Optional[Tuple[int, int, int, int]] = None) -> None:
+            footprint: Optional[Tuple[int, int, int, int]] = None) -> ObjectSpec:
         x, y = self.grid.point3d(*centre)
-        self.items[kind].append(ObjectSpec(self.name(name), kind, shape or SHAPE[kind], x, y, z, scale, angle,
-                                           footprint))
+        spec = ObjectSpec(self.name(name), kind, shape or SHAPE[kind], x, y, z, scale, angle, footprint)
+        self.items[kind].append(spec)
+        return spec
 
 
 def recognise(window: Window, segments: dict, features: Optional[Features] = None,
@@ -448,13 +466,13 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
         tx, ty = grid.to_tile(link.x, link.y)
         if not (0 <= tx < grid.w and 0 <= ty < grid.h):
             continue
-        col.add("door", "Door %d,%d" % (link.x, link.y), (tx + link.width / 2.0, ty + link.height / 2.0),
-                (float(link.width), float(link.height), 1.0), z=0.03,
-                footprint=(link.x, link.y, link.width, link.height))
+        door = col.add("door", "Door %d,%d" % (link.x, link.y), (tx + link.width / 2.0, ty + link.height / 2.0),
+                       (float(link.width), float(link.height), 1.0), z=0.03,
+                       footprint=(link.x, link.y, link.width, link.height))
         # the doorway is not part of the building behind it: the house stops at the marker, which stays in view
         doorway = [(tx + dx, ty + dy) for dx in range(link.width) for dy in range(link.height)]
         claim(doorway)
-        col.take("door", doorway)
+        col.take("door", doorway, door)
     sign_boxes = []
     for sign in sorted(feats.signs, key=lambda s: (s.y, s.x)):
         tx, ty = grid.to_tile(sign.x, sign.y)
@@ -463,18 +481,19 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
         label = sign_label(sign.text) or "Sign"
         cells = [(tx + dx, ty + dy) for dx in (0, 1) for dy in (0, 1)]
         sign_boxes.append((tx, ty))
-        col.add("sign", "Sign: " + label, (tx + 1.0, ty + 0.5), (1.0, 1.0, 1.0))
+        sign_obj = col.add("sign", "Sign: " + label, (tx + 1.0, ty + 0.5), (1.0, 1.0, 1.0))
         claim(cells)
-        col.take("sign", cells)
+        col.take("sign", cells, sign_obj)
     for chest in sorted(feats.chests, key=lambda c: (c.y, c.x)):
         tx, ty = grid.to_tile(chest.x, chest.y)
         if not (0 <= tx < grid.w and 0 <= ty < grid.h):
             continue
         cw, ch = CHEST_TILES
         cells = [(tx + dx, ty + dy) for dx in range(cw) for dy in range(ch)]
-        col.add("chest", "Chest %d,%d" % (chest.x, chest.y), (tx + cw / 2.0, ty + ch / 2.0), (1.0, 1.0, 1.0))
+        chest_obj = col.add("chest", "Chest %d,%d" % (chest.x, chest.y), (tx + cw / 2.0, ty + ch / 2.0),
+                            (1.0, 1.0, 1.0))
         claim(cells)
-        col.take("chest", cells)
+        col.take("chest", cells, chest_obj)
 
     # 5: trees. A stamp is found by the first two tiles of its SECOND row and the first of its third: the
     # first row is overwritten where one tree's roots meet the next row's top.
@@ -493,10 +512,10 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
                 if stamped < cols_ * rows_ // 3:
                     continue
                 wx, wy = grid.world(tx, top)
-                col.add("tree", "Tree %d,%d" % (wx, wy), (tx + cols_ / 2.0, top + rows_ / 2.0 - 1.0),
-                        (1.5, 1.5, 1.2))
+                tree = col.add("tree", "Tree %d,%d" % (wx, wy), (tx + cols_ / 2.0, top + rows_ / 2.0 - 1.0),
+                               (1.5, 1.5, 1.2))
                 claim(own)
-                col.take("tree", own)
+                col.take("tree", own, tree)
 
     # 6: the 2x2 liftable patterns
     matches: List[Tuple[int, int, str]] = []
@@ -521,8 +540,8 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
             if any(abs(tx - sx) <= 2 and abs(ty - sy) <= 2 for sx, sy in sign_boxes):
                 col.take("sign", cells)
                 continue
-            col.add("sign", "Sign %d,%d" % grid.world(tx, ty), (tx + 1.0, ty + 1.0), (1.0, 1.0, 1.0))
-            col.take("sign", cells)
+            board = col.add("sign", "Sign %d,%d" % grid.world(tx, ty), (tx + 1.0, ty + 1.0), (1.0, 1.0, 1.0))
+            col.take("sign", cells, board)
             continue
         run = 1
         if kind == "bush":                      # a row of bushes is one stretched hedge
@@ -532,12 +551,12 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
         wx, wy = grid.world(tx, ty)
         all_cells = [(tx + dx, ty + dy) for dx in range(2 * run) for dy in (0, 1)]
         if kind == "bush":
-            col.add("bush", "Bush %d,%d" % (wx, wy), (tx + run, ty + 1.0), (1.5 * run, 1.5, 1.2))
+            found = col.add("bush", "Bush %d,%d" % (wx, wy), (tx + run, ty + 1.0), (1.5 * run, 1.5, 1.2))
         elif kind == "boulder":
-            col.add("boulder", "Rock %d,%d" % (wx, wy), (tx + 1.0, ty + 1.0), (1.4, 1.4, 1.3))
+            found = col.add("boulder", "Rock %d,%d" % (wx, wy), (tx + 1.0, ty + 1.0), (1.4, 1.4, 1.3))
         else:
-            col.add("vase", "Vase %d,%d" % (wx, wy), (tx + 1.0, ty + 1.0), (1.0, 1.0, 1.0))
-        col.take(kind, all_cells)
+            found = col.add("vase", "Vase %d,%d" % (wx, wy), (tx + 1.0, ty + 1.0), (1.0, 1.0, 1.0))
+        col.take(kind, all_cells, found)
         i += run
 
     # natural cliffs: blocking tiles near the water that no object explained
@@ -578,6 +597,7 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
         ref = (grid.w / 2.0, grid.h / 2.0)
     centre_xy = grid.point3d(*ref)
 
+    _cover_tiles(grid, col)
     report = Report(blocking=total_block, natural=natural, inland_cliff=inland_cliff)
     kept: List[ObjectSpec] = []
     for kind in KINDS:
@@ -597,7 +617,142 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
     kept.sort(key=lambda o: (KINDS.index(o.kind), o.name))
     footprints = [o.footprint for o in kept if o.kind == "house" and o.footprint is not None]
     explained_world = {grid.world(tx, ty) for tx, ty in col.explained}
+    kept_ids = {id(o) for o in kept}
+    for kind in KINDS:
+        for o in col.items[kind]:
+            if id(o) not in kept_ids:
+                explained_world -= o.tiles          # dropped for the cap: no object there, the terrain rises
     return Recognised(kept, explained_world, footprints, report)
+
+
+# -- every blocking tile under collidable geometry ---------------------------------------------------------
+
+#: Kinds whose shape is fitted to a rectangle of their own blocking tiles (_cover_tiles). Signs keep their board
+#: (stretched over two tiles it would be a block) and doors are flat: their tiles get covers instead.
+FITTED_KINDS = ("house", "tree", "boulder", "bush", "vase", "wall", "blocker", "chest")
+COVER_SHAPE = "blocker.3ds"
+_SHAPE_BOUNDS: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {}
+
+
+def shape_bounds(shape: str) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
+    """The bounding box of a generated shape (``assets_gen.SHAPES``) at scale 1, None for one it does not make."""
+    hit = _SHAPE_BOUNDS.get(shape)
+    if hit is None:
+        from .assets_gen import SHAPES
+        make = SHAPES.get(shape)
+        if make is None:
+            return None
+        pts = [v for m in make().meshes for v in m.verts]
+        if not pts:
+            return None
+        hit = _SHAPE_BOUNDS[shape] = (tuple(min(p[i] for p in pts) for i in range(3)),   # type: ignore[assignment]
+                                      tuple(max(p[i] for p in pts) for i in range(3)))
+    return hit
+
+
+def _cover_tiles(grid: _Grid, col: _Collector) -> None:
+    """Make collidable geometry match the blocking tiles exactly, because the 3D client collides with shapes'
+    bounding boxes (pyReborn ``pyreborn3d/collide.py``) and the server with the 2D tiles: a box short of a
+    blocking tile lets a 3D walker into it (and the server pulls it back), a box over a walkable tile stops it
+    where a 2D walker goes (a doorway between two houses).
+
+    Each fitted object (FITTED_KINDS) is scaled and placed so its shape's box is exactly a rectangle of its own
+    blocking tiles: a house its footprint, the rest the largest rectangle of their tiles (a tree whose tiles are
+    much longer one way first becomes a row of trees). Every blocking tile an object explains that its box does
+    not cover (a house's trim, a doorway, a sign's tiles, a tree's ragged rows) is covered by a post cluster
+    (COVER_SHAPE) fitted to a rectangle of such tiles, the fewest rectangles found largest first. So no box
+    reaches past a blocking tile (to float precision) and every explained blocking tile is under one."""
+    trees: List[ObjectSpec] = []
+    for o in col.items["tree"]:
+        trees.extend(_split_tree(grid, col, o))
+    col.items["tree"] = trees
+    rest: Set[Tuple[int, int]] = set()              # window tiles
+    for kind in KINDS:
+        for o in col.items[kind]:
+            own = {grid.to_tile(*t) for t in o.tiles}
+            if not own:
+                continue
+            rect = None
+            if kind in FITTED_KINDS and shape_bounds(o.shape) is not None:
+                rect = _window_rect(grid, o.footprint) if kind == "house" and o.footprint else _largest_in(own)
+            if rect is not None:
+                _fit(grid, o, rect)
+                own -= {(rect[0] + i, rect[1] + j) for i in range(rect[2]) for j in range(rect[3])}
+            rest |= own
+    while rest:
+        x0, y0, w, h = _largest_in(rest)
+        cells = {(x0 + i, y0 + j) for i in range(w) for j in range(h)}
+        rest -= cells
+        wx, wy = grid.world(x0, y0)
+        cover = col.add("blocker", "Cover %d,%d" % (wx, wy), (x0 + w / 2.0, y0 + h / 2.0), (1.0, 1.0, 1.0),
+                        shape=COVER_SHAPE)
+        cover.tiles = {grid.world(*c) for c in cells}
+        _fit(grid, cover, (x0, y0, w, h))
+
+
+def _largest_in(cells: Set[Tuple[int, int]]) -> Tuple[int, int, int, int]:
+    """The largest rectangle (x0, y0, w, h) of ``cells`` (window tiles; one cell at least)."""
+    xs = [c[0] for c in cells]
+    ys = [c[1] for c in cells]
+    bx, by = min(xs), min(ys)
+    mask = [[False] * (max(xs) - bx + 1) for _ in range(max(ys) - by + 1)]
+    for x, y in cells:
+        mask[y - by][x - bx] = True
+    r = _largest_rect(mask, 1)
+    assert r is not None
+    return (bx + r[0], by + r[1], r[2], r[3])
+
+
+def _fit(grid: _Grid, o: ObjectSpec, rect: Tuple[int, int, int, int]) -> None:
+    """Scale and place ``o`` so its shape's box (seen from above) is exactly ``rect`` (window tiles)."""
+    lo, hi = shape_bounds(o.shape)          # type: ignore[misc]
+    x0, y0, w, h = rect
+    cx, cy = grid.point3d(x0 + w / 2.0, y0 + h / 2.0)
+    turned = abs(math.sin(o.angle)) > 0.5            # walls along y are turned a quarter
+    along_x, along_y = (h, w) if turned else (w, h)  # the rectangle's extent along the shape's own x and y
+    sx = along_x / max(hi[0] - lo[0], 1e-6)
+    sy = along_y / max(hi[1] - lo[1], 1e-6)
+    ox, oy = sx * (lo[0] + hi[0]) / 2.0, sy * (lo[1] + hi[1]) / 2.0     # the box's middle off the shape origin
+    if turned:                                       # the engine turns +x to -y and +y to +x a quarter round
+        ox, oy = oy, -ox
+    o.x, o.y = cx - ox, cy - oy
+    o.scale = (sx, sy, o.scale[2])
+    if o.kind == "house":
+        o.footprint = grid.world(x0, y0) + (w, h)
+
+
+def _window_rect(grid: _Grid, footprint: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+    tx, ty = grid.to_tile(footprint[0], footprint[1])
+    return (tx, ty, footprint[2], footprint[3])
+
+
+def _tile_box(grid: _Grid, tiles: Iterable[Tuple[int, int]]) -> Tuple[int, int, int, int]:
+    """(x0, y0, w, h) in window tiles of world ``tiles``."""
+    pts = [grid.to_tile(*t) for t in tiles]
+    x0, y0 = min(p[0] for p in pts), min(p[1] for p in pts)
+    return (x0, y0, max(p[0] for p in pts) - x0 + 1, max(p[1] for p in pts) - y0 + 1)
+
+
+def _split_tree(grid: _Grid, col: _Collector, tree: ObjectSpec) -> List[ObjectSpec]:
+    if not tree.tiles:
+        return [tree]
+    x0, y0, w, h = _tile_box(grid, tree.tiles)
+    long_, short = max(w, h), min(w, h)
+    parts = max(1, int(round(long_ / max(short, 1))))
+    if parts == 1:
+        return [tree]
+    out = []
+    tiles = set(tree.tiles)
+    for k, (off, size) in enumerate(_split_even(long_, -(-long_ // parts))):
+        rect = (x0 + off, y0, size, h) if w >= h else (x0, y0 + off, w, size)
+        own = {t for t in tiles if _gap(rect, grid.to_tile(*t)) == 0}
+        if not own:
+            continue
+        part = tree if k == 0 else ObjectSpec(col.name(tree.name + "/%d" % k), "tree", tree.shape, tree.x, tree.y,
+                                              tree.z, tree.scale, tree.angle)
+        part.tiles = own
+        out.append(part)
+    return out
 
 
 def _is_settlement(grid: _Grid, comp: Sequence[Tuple[int, int]], cliff: Set[Tuple[int, int]],
@@ -686,6 +841,18 @@ def _attach_doors(grid: _Grid, doors: List[ObjectSpec], houses: Sequence[Tuple[i
     return kept
 
 
+def _gap(rect: Tuple[int, int, int, int], tile: Tuple[int, int]) -> int:
+    x0, y0, w, h = rect
+    return max(x0 - tile[0], tile[0] - (x0 + w - 1), y0 - tile[1], tile[1] - (y0 + h - 1), 0)
+
+
+def _nearest_house(houses: Sequence[Tuple[Tuple[int, int, int, int], ObjectSpec]],
+                   tile: Tuple[int, int]) -> Optional[Tuple[int, ObjectSpec]]:
+    """(gap in tiles, house) of the house nearest ``tile`` (rectangles in window tiles), None without one."""
+    best = min(houses, key=lambda hr: _gap(hr[0], tile), default=None)
+    return (_gap(best[0], tile), best[1]) if best is not None else None
+
+
 def _touches(piece: Sequence[Tuple[int, int]], rect: Tuple[int, int, int, int]) -> bool:
     """True when a tile of ``piece`` lies within one tile of the rectangle (diagonals included)."""
     x0, y0, w, h = rect
@@ -703,6 +870,7 @@ def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]],
         mask[y - by0][x - bx0] = True
     guard = 0
     rects: List[Tuple[int, int, int, int]] = []         # in window tiles
+    houses: List[Tuple[Tuple[int, int, int, int], ObjectSpec]] = []      # (window tile rect, house)
     while guard < 400:
         guard += 1
         rect = _largest_rect(mask, MIN_HOUSE)
@@ -722,9 +890,10 @@ def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]],
                 shape = HOUSE_SHAPES[_hash2(wx, wy) % len(HOUSE_SHAPES)]
                 side = min(pw, ph)
                 sz = min(max(0.5 + side / 8.0, 0.9), 1.7)
-                col.add("house", "House %d,%d" % (wx, wy), (tx + pw / 2.0, ty + ph / 2.0),
-                        (pw / 6.0, ph / 5.0, sz), shape=shape, footprint=(wx, wy, pw, ph))
-                col.take("house", [(tx + i, ty + j) for i in range(pw) for j in range(ph)])
+                house = col.add("house", "House %d,%d" % (wx, wy), (tx + pw / 2.0, ty + ph / 2.0),
+                                (pw / 6.0, ph / 5.0, sz), shape=shape, footprint=(wx, wy, pw, ph))
+                col.take("house", [(tx + i, ty + j) for i in range(pw) for j in range(ph)], house)
+                houses.append(((tx, ty, pw, ph), house))
     left = [(bx0 + i, by0 + j) for j in range(bh) for i in range(bw) if mask[j][i]]
 
     def wall_run(x0: int, y0: int, w: int, h: int) -> None:
@@ -741,8 +910,9 @@ def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]],
                 centre = (x0 + w / 2.0, y0 + off + size / 2.0)
                 tiles = [(x0 + i, y0 + off + j) for i in range(w) for j in range(size)]
                 angle = math.pi / 2
-            col.add("wall", "Wall %d,%d/%d" % (wx, wy, k), centre, (size / 4.0, thin * 1.25, 1.2), angle=angle)
-            col.take("wall", tiles)
+            wall = col.add("wall", "Wall %d,%d/%d" % (wx, wy, k), centre, (size / 4.0, thin * 1.25, 1.2),
+                           angle=angle)
+            col.take("wall", tiles, wall)
 
     for piece in _components(left):
         px = [c[0] for c in piece]
@@ -751,9 +921,24 @@ def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]],
         w, h = max(px) - x0 + 1, max(py) - y0 + 1
         thin, long_ = min(w, h), max(w, h)
         if (thin <= 2 or len(piece) <= 24) and any(_touches(piece, r) for r in rects):
-            # eaves, steps and trim along a building's edge: part of that building
-            col.take("house", piece)
-            continue
+            # eaves, steps and trim along a building's edge: part of that building (a tile within TRIM_REACH
+            # of a house goes to the nearest one and is covered with it: _cover_tiles); what lies farther along
+            # the piece is a leftover like any other
+            rest = []
+            for tile in piece:
+                near = _nearest_house(houses, tile)
+                if near is not None and near[0] <= TRIM_REACH:
+                    col.take("house", [tile], near[1])
+                else:
+                    rest.append(tile)
+            if not rest:
+                continue
+            piece = rest
+            px = [c[0] for c in piece]
+            py = [c[1] for c in piece]
+            x0, y0 = min(px), min(py)
+            w, h = max(px) - x0 + 1, max(py) - y0 + 1
+            thin, long_ = min(w, h), max(w, h)
         if thin <= 2 and long_ >= 3 and len(piece) >= 0.4 * w * h:
             wall_run(x0, y0, w, h)
             continue
@@ -781,9 +966,9 @@ def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]],
                 cx0, cy0 = min(ix), min(iy)
                 cw, ch = max(ix) - cx0 + 1, max(iy) - cy0 + 1
                 kx, ky = grid.world(cx0, cy0)
-                col.add("blocker", "Block %d,%d" % (kx, ky), (cx0 + cw / 2.0, cy0 + ch / 2.0),
-                        (max(cw * 0.9, 1.0), max(ch * 0.9, 1.0), 1.0))
-                col.take("blocker", inside)
+                post = col.add("blocker", "Block %d,%d" % (kx, ky), (cx0 + cw / 2.0, cy0 + ch / 2.0),
+                               (max(cw * 0.9, 1.0), max(ch * 0.9, 1.0), 1.0))
+                col.take("blocker", inside, post)
 
 
 def _runs(cells: Set[Tuple[int, int]], horizontal: bool) -> List[Tuple[int, int, int, int]]:
