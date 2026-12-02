@@ -51,19 +51,36 @@ async def test_only_a_few_objects_are_ghosted_at_a_time_and_the_rest_waits_in_th
     pump = Pump(clock, ep, tr)
     alice = server.login(world, 1, "alice")
     pump.add(A1, "alice")
-    await pump.run(0.5)
+    await pump.run(0.2)                                              # early: the link's pace follows the client's ask
     session = world.sessions[alice.id]
     assert len(session.queue) > 40                                   # not all 80 at once
     waiting = []
     for _ in range(400):
         await pump.step()
-        waiting.append(w3d._creates_waiting(session.link))
+        waiting.append(session.link.ghost_creates_waiting)   # public ServerLink API
         if not session.queue:
             break
     assert not session.queue
     assert max(waiting) <= w3d.FEED_ALONE + 5                        # the link never holds a backlog of creates
     await pump.run(5, until=lambda: len(created_objects(pump, A1)) == 80)
     assert len(created_objects(pump, A1)) == 80
+
+
+async def test_the_feed_reads_the_links_public_queue_depth_only():
+    """Guard: the feed uses ServerLink.ghost_creates_waiting / ghost_updates_waiting, never the ghost manager."""
+    d = world_with(10)
+    clock, server, world, ep, tr = make_world(d)
+    pump = Pump(clock, ep, tr)
+    alice = server.login(world, 1, "alice")
+    pump.add(A1, "alice")
+    await pump.run(0.3)
+    link = world.sessions[alice.id].link
+    assert isinstance(type(link).ghost_creates_waiting, property) and isinstance(type(link).ghost_updates_waiting, property)
+    assert w3d._creates_waiting(link) == link.ghost_creates_waiting
+    assert w3d._updates_waiting(link) == link.ghost_updates_waiting
+    import inspect
+    src = inspect.getsource(w3d)
+    assert "_ghosts" not in src, "world3d must not reach into the link's ghost manager"
 
 
 async def test_the_feed_follows_the_player_when_it_moves_far():

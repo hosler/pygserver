@@ -541,16 +541,14 @@ class World3D:
 
 
 def _creates_waiting(link: ServerLink) -> int:
-    """Ghost creates the link has accepted and not yet written to a datagram. The link has no public
-    accessor for it; this and :func:`_updates_waiting` are the only reads of its ghost manager
-    (``GhostManager._creates`` / ``_updates``), and tests/test_world3d_ghost_order.py fails if they move."""
-    return len(link._ghosts._creates)      # type: ignore[attr-defined]
+    """Ghost creates the link has accepted and not yet written to a datagram."""
+    return link.ghost_creates_waiting
 
 
 def _updates_waiting(link: ServerLink) -> int:
     """Ghost updates (a player's move, chat, nickname) the link has not yet written. A datagram writes
     its creates first, so while one waits the feed adds no creates: the update gets the next packet."""
-    return len(link._ghosts._updates)      # type: ignore[attr-defined]
+    return link.ghost_updates_waiting
 
 
 def _interest_radius(scene: Any) -> float:
