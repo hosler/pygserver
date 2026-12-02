@@ -629,13 +629,16 @@ def _marker() -> Model3ds:
 
 
 def _blocker() -> Model3ds:
-    """Something small that blocks and the tiles do not name: a squat stone cairn."""
+    """Something small that blocks and the tiles do not name: a cluster of stone fence posts on a low
+    footing (the derive stretches it over the tiles it stands for, so the posts spread to its corners)."""
     m = Model3ds()
     m.material("stone", "stone.png")
-    s = m.mesh("cairn", "stone")
-    s.box(-0.48, 0.48, -0.42, 0.42, 0.0, 0.42, 1.0)
-    s.box(-0.34, 0.34, -0.3, 0.3, 0.42, 0.78, 1.0)
-    s.box(-0.4, 0.4, -0.36, 0.36, 0.78, 0.9, 1.0)
+    s = m.mesh("posts", "stone")
+    s.box(-0.5, 0.5, -0.5, 0.5, 0.0, 0.12, 1.0)                       # the footing
+    for px in (-0.36, 0.36):
+        for py in (-0.36, 0.36):
+            s.box(px - 0.1, px + 0.1, py - 0.1, py + 0.1, 0.12, 0.9, 1.0)
+            s.box(px - 0.13, px + 0.13, py - 0.13, py + 0.13, 0.9, 0.98, 1.0)   # cap
     return m
 
 

@@ -35,7 +35,7 @@ import secrets
 import time
 import weakref
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from reborn_protocol.link3d import oob
@@ -78,6 +78,20 @@ DEFAULT_INTEREST_M = 500.0
 MIN_INTEREST_M, MAX_INTEREST_M = 32.0, 2048.0
 LEAVE_FACTOR = 1.1
 _CHAT = section_bit(9)
+#: Scene objects are ghosted nearest-first, a few at a time, not all at once. The link writes at most
+#: one 400-byte datagram per SEND_INTERVAL_S (reborn_protocol.link3d.server_link: PACKET_BYTES,
+#: SEND_INTERVAL_S) and the ghost section writes creates lowest index first, before any update, so
+#: ghosting the whole world at once would hand out indices in scene order and queue every player
+#: update behind 255 creates. A derived object's create is about 67 bytes: a packet holds about two
+#: while terrain events take their 60 % share and about five after. The feed keeps this many creates
+#: waiting in the link (FEED_WITH_TERRAIN while terrain chunks are still going out, FEED_ALONE after),
+#: which fills every packet, gives the nearest objects the lowest indices and leaves a packet little
+#: backlog to queue an update behind.
+FEED_WITH_TERRAIN = 4
+FEED_ALONE = 8
+FEED_FIRST = 4
+#: The queue is sorted again when the player has moved this far (metres) from the last sort.
+RESORT_M = 16.0
 
 
 @dataclass
@@ -131,6 +145,10 @@ class Session3D:
     #: when the view is refreshed next.
     visible: Dict[Tuple[str, int], int] = field(default_factory=dict)
     next_relay: float = float("-inf")
+    #: Scene objects not ghosted yet, farthest first (``pop()`` is the nearest), and the position the
+    #: order was made for.
+    queue: List[SceneObject] = field(default_factory=list)
+    queue_origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     key: Tuple[str, int] = field(init=False)
 
@@ -227,12 +245,16 @@ class World3D:
         if old is not None:
             self.stats.links_replaced += 1
             self.detach(old, "replaced by a new link")
-        link = ServerLink(request, now, self.scene, address=address)
+        # The scene without its objects: they follow nearest-first (_feed).
+        link = ServerLink(request, now, replace(self.scene, objects=[]), address=address)
         session = Session3D(player, link, address, peer_ip(address[0]) or address[0],
                             position=tuple(link.player.position), last_move=now,
                             nickname=str(getattr(player, "nickname", "") or ""),
                             chat=str(getattr(player, "chat", "") or ""), move_budget_at=now)
         session.tcp_chat = session.chat
+        session.queue = list(self.scene.objects)
+        self._sort_queue(session)
+        self._feed(session, FEED_FIRST)
         terrain = self.scene.terrain
         if terrain is not None and terrain.material_names:
             # The terrain's texture names as a comma list on the text channel (link-spec 2.8,
@@ -306,7 +328,33 @@ class World3D:
             except Exception:
                 logger.exception("3D cross-play bridge tick failed")
         self._relay(now)
+        for session in list(self.sessions.values()):
+            if session.queue and not _updates_waiting(session.link):
+                target = FEED_WITH_TERRAIN if session.link.terrain_pending else FEED_ALONE
+                self._feed(session, target - _creates_waiting(session.link))
         return sent
+
+    # -- scene objects, nearest first ------------------------------------------------------
+
+    def _sort_queue(self, session: Session3D) -> None:
+        px, py, pz = session.position
+        session.queue_origin = session.position
+        session.queue.sort(key=lambda o: -((o.position[0] - px) ** 2 + (o.position[1] - py) ** 2
+                                           + (o.position[2] - pz) ** 2))
+
+    def _feed(self, session: Session3D, count: int) -> None:
+        """Ghost the ``count`` scene objects nearest the player (re-sorted when it moved far)."""
+        queue = session.queue
+        if not queue or count <= 0:
+            return
+        ox, oy, oz = session.queue_origin
+        x, y, z = session.position
+        if (x - ox) ** 2 + (y - oy) ** 2 + (z - oz) ** 2 > RESORT_M * RESORT_M:
+            self._sort_queue(session)
+        for _ in range(min(count, len(queue))):
+            obj = queue.pop()
+            if not session.link.upsert_object(obj):
+                self.stats.ghosts_refused += 1
 
     def receive(self, session: Session3D, data: bytes, now: float) -> None:
         """A datagram from a linked address; one link's failure closes that link only."""
@@ -490,6 +538,19 @@ class World3D:
     def close_all(self, reason: str = "server shutting down") -> None:
         for session in list(self.sessions.values()):
             self.detach(session, reason)
+
+
+def _creates_waiting(link: ServerLink) -> int:
+    """Ghost creates the link has accepted and not yet written to a datagram. The link has no public
+    accessor for it; this and :func:`_updates_waiting` are the only reads of its ghost manager
+    (``GhostManager._creates`` / ``_updates``), and tests/test_world3d_ghost_order.py fails if they move."""
+    return len(link._ghosts._creates)      # type: ignore[attr-defined]
+
+
+def _updates_waiting(link: ServerLink) -> int:
+    """Ghost updates (a player's move, chat, nickname) the link has not yet written. A datagram writes
+    its creates first, so while one waits the feed adds no creates: the update gets the next packet."""
+    return len(link._ghosts._updates)      # type: ignore[attr-defined]
 
 
 def _interest_radius(scene: Any) -> float:

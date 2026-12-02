@@ -144,19 +144,19 @@ def test_a_tile_pattern_on_non_blocking_tiles_is_not_an_object():
 
 def test_links_signs_and_chests_become_markers_posts_and_boxes_but_a_seam_link_does_not():
     feats = do.Features(
-        links=[do.LinkFeature(10, 12, 2, 1, "house.nw", "30", "40"),
+        links=[do.LinkFeature(10, 12, 2, 1, "house.nw", "30", "40"),     # beside the house below
                do.LinkFeature(0, 63, 64, 1, "next.nw", "playerx", "0"),         # a seam of the map
                do.LinkFeature(5, 5, 1, 20, "x.nw", "1", "playery")],
         signs=[do.SignFeature(20, 20, "Want a drink?#bJust chat beer.")],
         chests=[do.ChestFeature(30, 30)])
-    rec = recognise(seg(), feats)
+    rec = recognise(seg(blocks=[(12, 10, 6, 5)]), feats)
     door, = of(rec, "door")
     assert door.shape == "marker.3ds" and door.scale == (2.0, 1.0, 1.0) and door.z > 0
     assert (door.x, door.y) == (11.0 - 32.0, -(12.5 - 32.0))
     sign, = of(rec, "sign")
     assert sign.name == "Sign: Want a drink?" and sign.shape == "sign.3ds"
     assert of(rec, "chest")[0].shape == "chest.3ds"
-    assert [o.kind for o in rec.objects] == ["door", "sign", "chest"]
+    assert [o.kind for o in rec.objects] == ["door", "sign", "chest", "house"]
 
 
 @pytest.mark.parametrize("text,label", [
@@ -226,7 +226,7 @@ def test_the_real_cap_is_below_the_scene_and_link_limits():
 def test_a_derived_world_with_objects_passes_the_world_file_validation_and_is_deterministic():
     ids = {}
     stamp(ids, 40, 10, 0x009, 6, 10)
-    feats = do.Features(links=[do.LinkFeature(10, 12, 2, 1, "h.nw", "1", "2")], chests=[do.ChestFeature(30, 30)],
+    feats = do.Features(links=[do.LinkFeature(18, 22, 2, 1, "h.nw", "1", "2")], chests=[do.ChestFeature(30, 30)],
                         signs=[do.SignFeature(8, 40, "A sign")])
     s = seg(blocks=[(20, 20, 8, 6), (40, 10, 6, 10), (50, 50, 8, 1)], ids=ids)
 
@@ -249,8 +249,8 @@ def test_the_derive_without_objects_has_no_object_list():
     assert d.objects == [] and "objects" not in derive.to_world_dict(d)
 
 
-def test_the_derive_version_covers_the_object_rules():
-    assert derive.DERIVE_VERSION >= 2
+def test_the_derive_version_covers_the_object_rules_and_the_sea():
+    assert derive.DERIVE_VERSION >= 3
 
 
 # -- a real world ------------------------------------------------------------------------------------------------
@@ -264,10 +264,10 @@ def test_the_funtimes_village_gets_houses_trees_doors_signs_chests_within_the_ca
     world = World(SimpleNamespace(config=config))
     loaded = derive_cache.load_derived(config, world, use_cache=False)
     kept = loaded.derived.object_report.kept
-    assert kept["door"] == 10 and kept["sign"] == 2 and kept["chest"] == 4
+    assert 8 <= kept["door"] <= 10 and kept["sign"] == 2 and kept["chest"] == 4
     assert 40 <= kept["house"] <= 150 and 15 <= kept["tree"] <= 60 and kept["boulder"] == 3 and kept["bush"] >= 10
     assert sum(kept.values()) <= do.MAX_DERIVED_OBJECTS and not loaded.derived.object_report.dropped
-    assert loaded.derived.object_report.unexplained < 100
+    assert loaded.derived.object_report.unexplained < 300     # the ledges kept as rock are in it
     assert loaded.seconds < 5.0
     # signs name their first line; the two village signs are where the level puts them
     names = {o.name for o in loaded.derived.objects}
@@ -301,3 +301,83 @@ def test_the_doorway_is_not_part_of_the_house_behind_it():
     door, = of(rec, "door")
     assert door.y < house.y                                      # and the marker is south of it (3D -y)
     assert rec.report.cells["door"] == 2 and rec.report.unexplained == 0
+
+
+# -- recognition polish: ledges, door markers, fences -----------------------------------------------------------
+
+
+def _shore_with_mass(mass_y):
+    """A pond (rows 10..13) with its four-tile cliff band below it (rows 14..17) and a 6 x 4 mass at ``mass_y``."""
+    return seg(blocks=[(10, 14, 30, 4), (20, mass_y, 6, 4)], water=[(10, 10, 30, 4)])
+
+
+def test_a_mass_pressed_against_the_cliff_band_is_a_ledge_and_one_in_the_open_is_a_house():
+    ledge = recognise(_shore_with_mass(18))
+    assert not of(ledge, "house") and ledge.report.unexplained == 24
+    open_ground = recognise(_shore_with_mass(24))
+    assert [h.footprint for h in of(open_ground, "house")] == [(20, 24, 6, 4)]
+    # a ledge is not explained, so the terrain keeps it as rock
+    d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): _shore_with_mass(18)}))
+    assert not [o for o in d.objects if o.kind == "house"]
+    ci, cj = tilemap.tile_cell(d.window, 22, 19)
+    assert d.materials[cj][ci] == derive.ROCK
+
+
+def test_a_settlement_needs_open_ground_along_its_outline():
+    segment = seg(blocks=[(20, 20, 6, 6)])
+    grid = do._Grid(Window(0, 0, 1, 1), {(0, 0): segment})
+    comp = [(x, y) for x in range(20, 26) for y in range(20, 26)]
+    outline = [(x, 19) for x in range(20, 26)] + [(x, 26) for x in range(20, 26)] \
+        + [(19, y) for y in range(20, 26)] + [(26, y) for y in range(20, 26)]
+    assert do._is_settlement(grid, comp, set(), set(), set())
+    for x, y in outline[:12]:
+        grid.types[y][x] = 22                                  # half the outline is rock
+    assert not do._is_settlement(grid, comp, set(outline[:12]), set(), set())
+    # tiles an object took (a tree against the wall) are left out of the count: the open half decides
+    assert do._is_settlement(grid, comp, set(), set(outline[:12]), set())
+    for x, y in outline[:6]:
+        grid.types[y][x] = 0                                   # one side of six rock tiles: a quarter, still a house
+    assert do._is_settlement(grid, comp, set(outline[6:12]), set(), set())
+
+
+def test_a_door_marker_beside_a_house_is_kept_and_moved_flush_to_its_wall():
+    feats = do.Features(links=[do.LinkFeature(20, 27, 2, 1, "in.nw", "30", "40")])      # two tiles south of the house
+    rec = recognise(seg(blocks=[(20, 20, 8, 6)]), feats)
+    door, = of(rec, "door")
+    assert door.footprint == (20, 26, 2, 1)                  # moved up against the wall's south side
+    assert (door.x, door.y) == (21.0 - ORIGIN[0], -(26.5 - ORIGIN[1]))
+    assert rec.report.doors_dropped == 0
+
+
+def test_a_door_marker_with_no_house_within_two_tiles_is_dropped_and_counted():
+    feats = do.Features(links=[do.LinkFeature(10, 40, 2, 1, "in.nw", "30", "40"),
+                               do.LinkFeature(20, 29, 2, 1, "in.nw", "30", "40")])      # three tiles from the house
+    rec = recognise(seg(blocks=[(20, 20, 8, 6)]), feats)
+    assert not of(rec, "door")
+    assert rec.report.doors_dropped == 2 and rec.report.found["door"] == 2 and rec.report.kept["door"] == 0
+    assert rec.report.dropped == {}                         # not an over-the-cap drop
+    assert "2 door markers dropped" in "\n".join(rec.report.lines())
+
+
+def test_a_ragged_fence_ring_is_straight_wall_runs_and_not_a_scatter_of_blockers():
+    ring = [(10, 10, 10, 1), (10, 15, 10, 1), (10, 11, 1, 4), (19, 11, 1, 4)]
+    rec = recognise(seg(blocks=ring))
+    assert not of(rec, "blocker") and not of(rec, "house")
+    walls = of(rec, "wall")
+    assert len(walls) == 6                                   # the two 10-tile rows in two pieces each, the two columns
+    assert sum(w.scale[0] * 4 for w in walls) == pytest.approx(10 + 10 + 4 + 4)
+    assert rec.report.cells["wall"] == 28 and rec.report.unexplained == 0
+
+
+def test_two_rows_of_the_same_span_are_one_wall_two_tiles_thick():
+    # an L whose long arm is one tile wide: not a dense strip, so it is cut into runs
+    rec = recognise(seg(blocks=[(10, 10, 6, 2), (15, 12, 1, 6)]))
+    assert not of(rec, "blocker") and not of(rec, "house")
+    assert sorted(w.scale[1] for w in of(rec, "wall")) == [1.25, 2.5]
+    assert rec.report.cells["wall"] == 18 and rec.report.unexplained == 0
+
+
+def test_the_report_counts_inland_cliff_tiles_and_dropped_doors():
+    rec = recognise(_shore_with_mass(18))
+    lines = "\n".join(rec.report.lines())
+    assert "door markers dropped" in lines and "inland cliff tiles" in lines

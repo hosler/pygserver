@@ -18,7 +18,10 @@ What is recognised, in priority order (the order a 900 object cap drops from the
    is a row of houses. The house shape is picked from four by a hash of its position and scaled to
    the footprint. Evidence: a village's roofs and walls are the big compact blocking masses; trees
    and rocks are found by their tile patterns first, cliffs by the water, so what is left that is
-   compact and at least 3 x 3 is a roof. A mass with a door link in it is only the clearest case.
+   compact and at least 3 x 3 is a roof. A mass with a door link in it is only the clearest case. A mass
+   is a settlement only when walkable ground lies along most of its outline (:data:`HOUSE_MIN_OPEN`) and
+   little of the outline is shore cliff (:data:`HOUSE_MAX_CLIFF`): a ledge or cave wall inland of the
+   shore is blocking tiles with rock around it, and stays terrain (a plateau).
 5. ``tree``: the reference client's big tree is a 6 x 9 stamp from the tileset (top-left tile 0x009,
    ids following the sheet's 16 column layout: see :data:`TREE_STAMPS`); a stamp is found by the first
    two tiles of its second row and the first of its third, because a second row of trees overlaps
@@ -30,8 +33,12 @@ What is recognised, in priority order (the order a 900 object cap drops from the
    near. A run of bushes in one row is one stretched hedge.
 7. ``wall``: what is left of a blocking mass after the rectangles, when it is a line of one or
    two tiles (fences, low walls, hedges): wall pieces along it.
-8. ``blocker``: any other small blocking leftover (a generic cairn). The tile data cannot tell a
-   stump from a rock here, so it does not try.
+8. ``blocker``: any other small blocking leftover (a post cluster on a low stone footing). The tile data
+   cannot tell a stump from a rock here, so it does not try. A ragged line of leftovers (a fence ring,
+   a dotted hedge) is cut into straight runs of three tiles or more first, and each run is a wall.
+
+A door marker is kept only within :data:`DOOR_ATTACH_TILES` tiles of a house and is moved flush against
+that house's wall, so none floats in a gap; a doorway with no building near it is not drawn.
 
 Blocking tiles within :data:`SHORE` tiles of water or the map's edge are the natural cliffs: no object,
 and the terrain derive keeps them as plateaus. Every blocking tile an object takes is "explained" and
@@ -60,6 +67,13 @@ TYPE_WATER = 11
 TYPE_LAVA = 12
 #: Blocking tiles this close (Chebyshev) to water, lava or a missing segment are natural cliff.
 SHORE = 4
+#: A blocking mass is a settlement only when at least this share of the ground around it (4-neighbours,
+#: counting walkable ground, other unexplained blocking tiles and water; tiles an object took are left
+#: out) is walkable, and at most HOUSE_MAX_CLIFF of the counted tiles are shore cliff.
+HOUSE_MIN_OPEN = 0.55
+HOUSE_MAX_CLIFF = 0.3
+#: A door marker farther than this from every house (tiles, Chebyshev gap) is dropped; nearer ones move flush to the wall.
+DOOR_ATTACH_TILES = 2
 MIN_HOUSE = 3
 MAX_HOUSE_SIDE = 12
 NAME_MAX = 64
@@ -153,12 +167,16 @@ class Report:
     blocking: int = 0
     natural: int = 0
     unexplained: int = 0
+    inland_cliff: int = 0                                   # blocking tiles of masses refused as settlements
+    doors_dropped: int = 0                                  # door markers with no house within DOOR_ATTACH_TILES
 
     @property
     def dropped(self) -> Dict[str, int]:
         """Dropped for the cap (slope drops are in :attr:`sloped`)."""
-        return {k: self.found.get(k, 0) - self.kept.get(k, 0) - self.sloped.get(k, 0) for k in self.found
-                if self.found.get(k, 0) != self.kept.get(k, 0) + self.sloped.get(k, 0)}
+        return {k: self.found.get(k, 0) - self.kept.get(k, 0) - self.sloped.get(k, 0)
+                - (self.doors_dropped if k == "door" else 0) for k in self.found
+                if self.found.get(k, 0) != self.kept.get(k, 0) + self.sloped.get(k, 0)
+                + (self.doors_dropped if k == "door" else 0)}
 
     def lines(self) -> List[str]:
         out = ["objects: %d kept of %d found (cap %d)"
@@ -172,6 +190,9 @@ class Report:
         out.append("blocking tiles %d: %d natural cliff (%.0f%%), %d unexplained (%.0f%%), rest in objects"
                    % (self.blocking, self.natural, 100.0 * self.natural / total, self.unexplained,
                       100.0 * self.unexplained / total))
+        out.append("%d inland cliff tiles kept as terrain (masses with too little open ground), "
+                   "%d door markers dropped (no house within %d tiles)"
+                   % (self.inland_cliff, self.doors_dropped, DOOR_ATTACH_TILES))
         return out
 
 
@@ -247,7 +268,7 @@ class _Grid:
 
 #: Half extents (x, y) in metres of the shapes at scale 1, to test the ground under an object.
 HALF_EXTENT = {"door": (0.5, 0.5), "sign": (0.5, 0.15), "chest": (0.55, 0.4), "boulder": (0.8, 0.8),
-               "bush": (0.65, 0.65), "vase": (0.5, 0.45), "wall": (2.0, 0.3), "blocker": (0.5, 0.45)}
+               "bush": (0.65, 0.65), "vase": (0.5, 0.45), "wall": (2.0, 0.3), "blocker": (0.5, 0.5)}
 #: Kinds that are never dropped for a slope: houses stand on flattened ground, a tree is one trunk.
 SLOPE_EXEMPT = ("house", "tree")
 #: A small object is dropped when the ground under its extent differs by more than this (metres): it
@@ -428,7 +449,8 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
         if not (0 <= tx < grid.w and 0 <= ty < grid.h):
             continue
         col.add("door", "Door %d,%d" % (link.x, link.y), (tx + link.width / 2.0, ty + link.height / 2.0),
-                (float(link.width), float(link.height), 1.0), z=0.03)
+                (float(link.width), float(link.height), 1.0), z=0.03,
+                footprint=(link.x, link.y, link.width, link.height))
         # the doorway is not part of the building behind it: the house stops at the marker, which stays in view
         doorway = [(tx + dx, ty + dy) for dx in range(link.width) for dy in range(link.height)]
         claim(doorway)
@@ -521,6 +543,7 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
     # natural cliffs: blocking tiles near the water that no object explained
     near_sea = grid.shore(SHORE)
     residue = set()
+    cliff = set()
     natural = 0
     total_block = 0
     for ty in range(grid.h):
@@ -533,12 +556,19 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
                 continue
             if near_sea[ty][tx]:
                 natural += 1
+                cliff.add((tx, ty))
             else:
                 residue.add((tx, ty))
 
-    # 4 and 7-8: buildings, then lines and small leftovers, from what is left
+    # 4 and 7-8: buildings, then lines and small leftovers, from what is left. A mass with rock round
+    # it instead of open ground is a ledge or a cave wall: terrain, not a house.
+    inland_cliff = 0
     for comp in _components(residue):
-        _building_pass(grid, col, comp)
+        if not _is_settlement(grid, comp, cliff, col.explained, claimed):
+            inland_cliff += len(comp)
+            residue.difference_update(comp)
+            continue
+        _building_pass(grid, col, comp, cliff)
 
     # keep in priority order, nearest the start first within a kind, up to the cap
     if start is not None and window.contains_segment(start[0], start[1]):
@@ -548,13 +578,15 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
         ref = (grid.w / 2.0, grid.h / 2.0)
     centre_xy = grid.point3d(*ref)
 
-    report = Report(blocking=total_block, natural=natural)
+    report = Report(blocking=total_block, natural=natural, inland_cliff=inland_cliff)
     kept: List[ObjectSpec] = []
     for kind in KINDS:
         found = col.items[kind]
         if not found:
             continue
         report.found[kind] = len(found)
+        if kind == "door":
+            found = _attach_doors(grid, found, [h.footprint for h in col.items['house'] if h.footprint], report)
         order = sorted(found, key=lambda o: ((o.x - centre_xy[0]) ** 2 + (o.y - centre_xy[1]) ** 2, o.name))
         room = max(cap - len(kept), 0)
         take = order[:room]
@@ -568,13 +600,100 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
     return Recognised(kept, explained_world, footprints, report)
 
 
+def _is_settlement(grid: _Grid, comp: Sequence[Tuple[int, int]], cliff: Set[Tuple[int, int]],
+                   explained: Set[Tuple[int, int]], claimed: Set[Tuple[int, int]]) -> bool:
+    """Whether the blocking mass ``comp`` has open ground along its outline (see HOUSE_MIN_OPEN).
+
+    The outline is the set of 4-neighbours outside the mass. Walkable tiles count as open; shore
+    cliff tiles, other blocking tiles no object took, water, lava and missing segments count as
+    closed (tiles past the window edge count for neither); tiles an object took (a tree against a wall, a doorway) are left out of both sides."""
+    cells = set(comp)
+    seen: Set[Tuple[int, int]] = set()
+    opened = closed = cliffs = 0
+    for x, y in comp:
+        for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if n in cells or n in seen:
+                continue
+            seen.add(n)
+            if n in explained or n in claimed:
+                continue
+            if not grid.inside(*n):
+                continue                                # past the window edge: unknown, counts for neither
+            t = grid.types[n[1]][n[0]]
+            if t in BLOCKING_TYPES or t in (TYPE_WATER, TYPE_LAVA) or t == -1:
+                closed += 1
+                if n in cliff:
+                    cliffs += 1
+            else:
+                opened += 1
+    counted = opened + closed
+    if counted == 0:
+        return True
+    return opened / counted >= HOUSE_MIN_OPEN and cliffs / counted <= HOUSE_MAX_CLIFF
+
+
+def _hugs_cliff(grid: _Grid, rect: Tuple[int, int, int, int], cliff: Set[Tuple[int, int]]) -> bool:
+    """Whether the ring of tiles around ``rect`` (diagonals included) is shore cliff, water or a missing
+    segment on at least HOUSE_MAX_CLIFF of the tiles that are walkable or one of those: a mass pressed
+    against the plateau is a ledge, not a house. Tiles past the window edge count for neither."""
+    x0, y0, w, h = rect
+    opened = closed = 0
+    for y in range(y0 - 1, y0 + h + 1):
+        for x in range(x0 - 1, x0 + w + 1):
+            if x0 <= x < x0 + w and y0 <= y < y0 + h:
+                continue
+            if not grid.inside(x, y):
+                continue                                # past the window edge: unknown, counts for neither
+            t = grid.types[y][x]
+            if (x, y) in cliff or t in (TYPE_WATER, TYPE_LAVA) or t == -1:
+                closed += 1
+            elif t not in BLOCKING_TYPES:
+                opened += 1
+    return closed > 0 and closed / (closed + opened) >= HOUSE_MAX_CLIFF
+
+
+def _attach_doors(grid: _Grid, doors: List[ObjectSpec], houses: Sequence[Tuple[int, int, int, int]],
+                  report: Report) -> List[ObjectSpec]:
+    """Doors within DOOR_ATTACH_TILES of a house, moved flush against its nearest wall; the rest are dropped."""
+    kept: List[ObjectSpec] = []
+    for d in doors:
+        dx, dy, dw, dh = d.footprint  # type: ignore[misc]
+        best = None
+        for hx, hy, hw, hh in houses:
+            gx = max(hx - (dx + dw), dx - (hx + hw), 0)
+            gy = max(hy - (dy + dh), dy - (hy + hh), 0)
+            gap = max(gx, gy)
+            if gap <= DOOR_ATTACH_TILES and (best is None or (gap, gx + gy) < best[0]):
+                best = ((gap, gx + gy), (hx, hy, hw, hh))
+        if best is None:
+            report.doors_dropped += 1
+            continue
+        hx, hy, hw, hh = best[1]
+        nx, ny = dx, dy
+        if dx + dw < hx:                  # west of the house: flush against its west wall
+            nx = hx - dw
+        elif dx >= hx + hw:
+            nx = hx + hw
+        if dy + dh < hy:
+            ny = hy - dh
+        elif dy >= hy + hh:
+            ny = hy + hh
+        if (nx, ny) != (dx, dy):
+            tx, ty = grid.to_tile(nx, ny)
+            d.x, d.y = grid.point3d(tx + dw / 2.0, ty + dh / 2.0)
+            d.footprint = (nx, ny, dw, dh)
+        kept.append(d)
+    return kept
+
+
 def _touches(piece: Sequence[Tuple[int, int]], rect: Tuple[int, int, int, int]) -> bool:
     """True when a tile of ``piece`` lies within one tile of the rectangle (diagonals included)."""
     x0, y0, w, h = rect
     return any(x0 - 1 <= x <= x0 + w and y0 - 1 <= y <= y0 + h for x, y in piece)
 
 
-def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]]) -> None:
+def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]],
+                   cliff: Set[Tuple[int, int]]) -> None:
     xs = [c[0] for c in comp]
     ys = [c[1] for c in comp]
     bx0, by0 = min(xs), min(ys)
@@ -590,10 +709,12 @@ def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]]) ->
         if rect is None:
             break
         x0, y0, w, h = rect
-        rects.append((bx0 + x0, by0 + y0, w, h))
         for j in range(y0, y0 + h):
             for i in range(x0, x0 + w):
                 mask[j][i] = False
+        if _hugs_cliff(grid, (bx0 + x0, by0 + y0, w, h), cliff):
+            continue                                    # a ledge on the cliff: it stays terrain
+        rects.append((bx0 + x0, by0 + y0, w, h))
         for ox, pw in _split_even(w, MAX_HOUSE_SIDE):
             for oy, ph in _split_even(h, MAX_HOUSE_SIDE):
                 tx, ty = bx0 + x0 + ox, by0 + y0 + oy
@@ -605,45 +726,94 @@ def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]]) ->
                         (pw / 6.0, ph / 5.0, sz), shape=shape, footprint=(wx, wy, pw, ph))
                 col.take("house", [(tx + i, ty + j) for i in range(pw) for j in range(ph)])
     left = [(bx0 + i, by0 + j) for j in range(bh) for i in range(bw) if mask[j][i]]
+
+    def wall_run(x0: int, y0: int, w: int, h: int) -> None:
+        """Wall pieces along a straight run of tiles (the longer side), at most 8 tiles each."""
+        wx, wy = grid.world(x0, y0)
+        thin, long_ = min(w, h), max(w, h)
+        along_x = w >= h
+        for k, (off, size) in enumerate(_split_even(long_, 8)):
+            if along_x:
+                centre = (x0 + off + size / 2.0, y0 + h / 2.0)
+                tiles = [(x0 + off + i, y0 + j) for i in range(size) for j in range(h)]
+                angle = 0.0
+            else:
+                centre = (x0 + w / 2.0, y0 + off + size / 2.0)
+                tiles = [(x0 + i, y0 + off + j) for i in range(w) for j in range(size)]
+                angle = math.pi / 2
+            col.add("wall", "Wall %d,%d/%d" % (wx, wy, k), centre, (size / 4.0, thin * 1.25, 1.2), angle=angle)
+            col.take("wall", tiles)
+
     for piece in _components(left):
         px = [c[0] for c in piece]
         py = [c[1] for c in piece]
         x0, y0 = min(px), min(py)
         w, h = max(px) - x0 + 1, max(py) - y0 + 1
-        wx, wy = grid.world(x0, y0)
         thin, long_ = min(w, h), max(w, h)
         if (thin <= 2 or len(piece) <= 24) and any(_touches(piece, r) for r in rects):
             # eaves, steps and trim along a building's edge: part of that building
             col.take("house", piece)
             continue
         if thin <= 2 and long_ >= 3 and len(piece) >= 0.4 * w * h:
-            along_x = w >= h
-            for k, (off, size) in enumerate(_split_even(long_, 8)):
-                if along_x:
-                    centre = (x0 + off + size / 2.0, y0 + h / 2.0)
-                    scale = (size / 4.0, thin * 1.25, 1.2)
-                    tiles = [(x0 + off + i, y0 + j) for i in range(size) for j in range(h)]
-                    angle = 0.0
-                else:
-                    centre = (x0 + w / 2.0, y0 + off + size / 2.0)
-                    scale = (size / 4.0, thin * 1.25, 1.2)
-                    tiles = [(x0 + i, y0 + off + j) for i in range(w) for j in range(size)]
-                    angle = math.pi / 2
-                col.add("wall", "Wall %d,%d/%d" % (wx, wy, k), centre, scale, angle=angle)
-                col.take("wall", tiles)
-        else:
-            # irregular or small: one cairn per 3 x 3 block that holds at least three leftover tiles
-            cells = set(piece)
-            for by in range(y0, y0 + h, 3):
-                for bxx in range(x0, x0 + w, 3):
-                    inside = [(x, y) for x, y in cells if bxx <= x < bxx + 3 and by <= y < by + 3]
-                    if len(inside) < (1 if len(piece) <= 3 else 3):
-                        continue
-                    ix = [c[0] for c in inside]
-                    iy = [c[1] for c in inside]
-                    cx0, cy0 = min(ix), min(iy)
-                    cw, ch = max(ix) - cx0 + 1, max(iy) - cy0 + 1
-                    kx, ky = grid.world(cx0, cy0)
-                    col.add("blocker", "Block %d,%d" % (kx, ky), (cx0 + cw / 2.0, cy0 + ch / 2.0),
-                            (max(cw * 0.9, 1.0), max(ch * 0.9, 1.0), 1.0 + 0.25 * min(cw, ch)))
-                    col.take("blocker", inside)
+            wall_run(x0, y0, w, h)
+            continue
+        cells = set(piece)
+        if len(piece) >= 3 and not any(all((x + dx, y + dy) in cells for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+                                       for x, y in piece):
+            # a ragged line (a fence ring, a dotted hedge): straight runs of three tiles or more are
+            # walls, merged when two neighbouring rows or columns have the same span
+            for horizontal in (True, False):
+                for rx, ry, rw, rh in _runs(cells, horizontal):
+                    wall_run(rx, ry, rw, rh)
+                    cells.difference_update((rx + i, ry + j) for i in range(rw) for j in range(rh))
+        if not cells:
+            continue
+        # irregular or small: one post cluster per 3 x 3 block that holds at least three leftover tiles
+        cx_min, cy_min = min(c[0] for c in cells), min(c[1] for c in cells)
+        cx_max, cy_max = max(c[0] for c in cells), max(c[1] for c in cells)
+        for by in range(cy_min, cy_max + 1, 3):
+            for bxx in range(cx_min, cx_max + 1, 3):
+                inside = [(x, y) for x, y in cells if bxx <= x < bxx + 3 and by <= y < by + 3]
+                if len(inside) < (1 if len(cells) <= 3 else 3):
+                    continue
+                ix = [c[0] for c in inside]
+                iy = [c[1] for c in inside]
+                cx0, cy0 = min(ix), min(iy)
+                cw, ch = max(ix) - cx0 + 1, max(iy) - cy0 + 1
+                kx, ky = grid.world(cx0, cy0)
+                col.add("blocker", "Block %d,%d" % (kx, ky), (cx0 + cw / 2.0, cy0 + ch / 2.0),
+                        (max(cw * 0.9, 1.0), max(ch * 0.9, 1.0), 1.0))
+                col.take("blocker", inside)
+
+
+def _runs(cells: Set[Tuple[int, int]], horizontal: bool) -> List[Tuple[int, int, int, int]]:
+    """Straight runs of at least three tiles (x0, y0, w, h), maximal along the chosen axis; runs of the
+    same span in consecutive lines merge into one block at most two tiles thick."""
+    lines: Dict[int, List[int]] = {}
+    for x, y in cells:
+        a, b = (y, x) if horizontal else (x, y)
+        lines.setdefault(a, []).append(b)
+    spans: List[Tuple[int, int, int]] = []              # (line, start, length)
+    for a, bs in lines.items():
+        bs.sort()
+        start = prev = bs[0]
+        for v in bs[1:] + [None]:  # type: ignore[list-item]
+            if v is not None and v == prev + 1:
+                prev = v
+                continue
+            if prev - start + 1 >= 3:
+                spans.append((a, start, prev - start + 1))
+            if v is not None:
+                start = prev = v
+    spans.sort(key=lambda t: (t[1], t[2], t[0]))
+    out: List[Tuple[int, int, int, int]] = []
+    i = 0
+    while i < len(spans):
+        a, start, length = spans[i]
+        thick = 1
+        while (thick < 2 and i + thick < len(spans) and spans[i + thick][1:] == (start, length)
+               and spans[i + thick][0] == a + thick):
+            thick += 1
+        out.append((start, a, length, thick) if horizontal else (a, start, thick, length))
+        i += thick
+    return out

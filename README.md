@@ -308,6 +308,13 @@ world3dfile = config/world3d.json   # default; must stay inside the server folde
 - Each 3D client sees the nearest 64 other players within the sky's visible
   distance (default 500 m). Positions in that view refresh at most 10 times a
   second. Chat and nickname changes go out on the tick they happen.
+- A link gets the world's scene objects nearest its player first, a few at a
+  time (`World3D._feed`), not all at once. The pace is the link's own: one
+  400-byte datagram per 50 ms, terrain events taking 60 % of it while chunks
+  are still going out, and about 67 bytes per object (about 50 objects a second
+  while terrain streams, about 100 with the terrain cached). The feed keeps only
+  a packet's worth of creates waiting and holds while a player update waits, so
+  other players' moves are not queued behind the world.
 
 With `enable3d` off, the server sends the same bytes as before.
 
@@ -341,13 +348,19 @@ window is the whole gmap (up to 4 x 4) or 4 x 4 around the start level's
 segment. North is up in both views (`world3d/tilemap.py`: 3D y runs north, 2D y
 runs south). Water tiles become lowered ground with water blocks, blocking
 masses at the shore (the cliffs) become rock plateaus, sand lies at shores.
+Where the window is smaller than the 256 x 256 terrain, the rest is sea out to
+the terrain edge (the map ends there), except on a side where the gmap goes on
+past the window: that frame stays bare land.
 Objects (`world3d/derive_objects.py`, at most 900): level links to other levels
-as flat door markers (map seams are skipped), signs as posts labelled with
+as flat door markers (map seams are skipped; a marker is kept only within two
+tiles of a house and moved flush against its wall), signs as posts labelled with
 their first line, chests, houses from compact blocking masses of at least 3 x 3
-tiles (four shapes, scaled to the footprint, on flattened ground), the classic
-big tree, bushes, rocks and vases from the reference client's 2 x 2 tile
-patterns, walls from one-tile lines and a generic cairn for other small
-blockers. Every object is placed on the derived ground. The tool below prints
+tiles (four shapes, scaled to the footprint, on flattened ground; a mass with
+rock round it instead of open ground stays terrain, a rock plateau), the
+classic big tree, bushes, rocks and vases from the reference client's 2 x 2 tile
+patterns, walls from one- and two-tile lines (a ragged fence ring is cut into
+straight runs) and a post cluster for other small blockers. Every object is
+placed on the derived ground. The tool below prints
 the count of each kind and what the cap or a slope dropped.
 `world3dfile` is ignored. A gmap that is not listed in `gmaps` or cannot be
 read leaves the server running 2D only, with an error in the log.

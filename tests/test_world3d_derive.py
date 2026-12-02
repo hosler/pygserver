@@ -67,7 +67,8 @@ def test_the_water_mask_equals_the_water_tiles_and_the_rectangles_cover_exactly(
 
 def test_the_north_edge_of_a_level_is_the_high_y_edge_in_3d():
     d = build({(0, 0): segment(lambda x, y: 11 if (x, y) == (5, 0) else 0)})
-    (i0, j0, w, h), = d.water_cells
+    i0, j0 = tilemap.tile_cell(d.window, 5, 0)
+    assert d.classes[j0][i0] == WATER and d.classes[j0 - 1][i0] == GROUND   # the tile south of it is land
     x, y = i0 - 128 + 0.5, j0 - 128 + 0.5                       # the water tile's centre in 3D
     assert (x, y) == tilemap.world_to_3d(d.window, 5.5, 0.5)
     assert y > 0 and y == 31.5                                  # window origin (32, 32): row 0 is 31.5 m north
@@ -117,8 +118,37 @@ def test_materials_sand_by_water_dirt_for_swamp_and_lava_grass_otherwise():
 def test_cells_the_map_does_not_have_are_flat_border():
     d = build({(0, 0): flat()}, window=Window(0, 0, 2, 2))
     ci, cj = tilemap.tile_cell(d.window, 100, 100)
-    assert d.classes[cj][ci] == BORDER and d.classes[0][0] == BORDER
-    assert min(map(min, d.heights)) == 0 and max(map(max, d.heights)) == 0
+    assert d.classes[cj][ci] == BORDER                          # inside the window, no segment: flat ground
+    assert d.heights[cj][ci] == 0 and d.materials[cj][ci] == derive.GRASS
+
+
+def test_past_the_window_the_sea_goes_on_to_the_terrain_edge():
+    """The terrain is 256 x 256 m; a smaller window (the whole map) leaves a frame, which is sea, whatever
+    the window's own edge is (water or land)."""
+    for edge in (11, 0):
+        d = build({(0, 0): segment(lambda x, y: edge if min(x, y, 63 - x, 63 - y) == 0 else 0)})
+        assert d.classes[0][0] == d.classes[255][255] == d.classes[0][255] == d.classes[255][0] == WATER
+        assert all(d.classes[j][i] == WATER for j in (0, 10, 31) for i in range(256))
+        assert d.heights[0][0] == derive.H_WATER and d.materials[0][0] == derive.SAND
+        ci, cj = tilemap.tile_cell(d.window, 30, 30)
+        assert d.classes[cj][ci] == GROUND and d.heights[cj][ci] == 0     # the window's own land is untouched
+        assert d.water_blocks and sum(w * h for _, _, w, h in d.water_blocks) >= 256 * 256 - 64 * 64
+
+
+def test_a_side_where_the_map_goes_on_keeps_its_land_border():
+    """The map is 128 tiles wide and 64 tall and the window shows its west segment: east is land the window
+    does not show, so it stays bare border; the other three sides are the end of the map, so sea."""
+    d = build({(0, 0): flat()}, extent=(128, 64))
+    ci, cj = tilemap.tile_cell(d.window, 63, 30)               # the window's east edge, mid height
+    wi, _ = tilemap.tile_cell(d.window, 0, 30)
+    assert d.classes[cj][ci + 5] == BORDER and d.classes[cj][wi - 5] == WATER
+    assert d.classes[250][ci] == WATER and d.classes[5][ci] == WATER           # north and south of the window
+    assert d.classes[250][255] == BORDER and d.classes[5][255] == BORDER       # the east frame is not sea, corners too
+
+
+def test_the_window_edge_of_a_derived_world_is_unchanged_when_it_fills_the_terrain():
+    d = build({(gx, gy): flat() for gx in range(4) for gy in range(4)}, window=Window(0, 0, 4, 4))
+    assert all(c == GROUND for row in d.classes for c in row)
 
 
 def test_the_spawn_is_the_start_position_in_3d():
@@ -275,7 +305,7 @@ def test_level_source_puts_the_level_in_the_middle(tmp_path):
     assert d.window == Window(0, 0, 1, 1)
     ci, cj = tilemap.tile_cell(d.window, 12, 12)
     assert (ci, cj) == (12 + 128 - 32, 32 - 12 - 1 + 128) and d.classes[cj][ci] == WATER
-    assert d.classes[0][0] == BORDER
+    assert d.classes[0][0] == WATER                             # past the level the sea goes on
 
 
 def test_the_configured_window_is_used(tmp_path):
@@ -366,4 +396,5 @@ def test_the_funtimes_gmap_derives_in_time_and_agrees_with_its_tiles(tmp_path):
                 assert (d.classes[cj][ci] == WATER) == (t == 11)
                 water += t == 11
     assert water > 1000
-    assert sum(w * h for _, _, w, h in d.water_cells) == water
+    outside = 256 * 256 - d.window.cols * d.window.rows * 64 * 64        # the sea past the window
+    assert sum(w * h for _, _, w, h in d.water_cells) == water + outside

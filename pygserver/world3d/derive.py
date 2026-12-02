@@ -10,7 +10,9 @@ read through ``Level.tile_type_at`` as the 2D collision does):
 
 * classes per tile: WATER (11), LAVA (12), SWAMP (6), BLOCK (20, 21, 22: the wall types), else GROUND;
   a tile outside the map, or in a window cell the gmap leaves empty, is flat BORDER ground (2D
-  collision calls those blocking; a 3D player is kept in by the terrain edge instead);
+  collision calls those blocking; a 3D player is kept in by the terrain edge instead). Past the window
+  (the terrain is 256 x 256 m, a window up to 4 x 4 segments) the sea goes on to the terrain edge, but
+  not on a side where the gmap has more segments (:func:`_extend_sea`);
 * tile heights: ground 0 m, water -1.0 m, lava -0.5 m, plateau 1.5 m. Only tiles covered by a fully
   blocking 3 x 3 square (a morphological opening) of tiles that no object explains are plateaus, so
   houses, trees, fences and tree lines stay flat (they are objects now) and only natural masses (the
@@ -51,7 +53,7 @@ from .derive_objects import Features
 from .tilemap import GRID_SQUARES, Window
 
 #: Bump when the output for the same input changes: it is part of the cache key.
-DERIVE_VERSION = 2
+DERIVE_VERSION = 3
 
 GROUND, WATER, LAVA, SWAMP, BLOCK, BORDER = range(6)
 CLASS_NAMES = ("ground", "water", "lava", "swamp", "block", "border")
@@ -161,7 +163,41 @@ def _fill_classes(inp: DeriveInput) -> Tuple[List[List[int]], List[List[bool]], 
                     row_n[ci0 + lx] = True
                 if ids[base + lx] in inp.path_tiles:
                     row_p[ci0 + lx] = True
+    _extend_sea(inp, classes)
     return classes, near, pathy
+
+
+def _extend_sea(inp: DeriveInput, classes: List[List[int]]) -> None:
+    """Fill the terrain past the window with sea, out to the terrain edge.
+
+    The 3D world ends at the map: where the window is smaller than the 256 x 256 terrain, the rest
+    is sea (water class, so lowered ground and a water block) instead of a bare green frame. A
+    side where the gmap goes on past the window (more segments there) keeps its bare border: that
+    is land the window just does not show. Cells in a window segment the gmap leaves empty are
+    never changed."""
+    n = GRID_SQUARES
+    w = inp.window
+    size = coords.LEVEL_SIZE
+    ci0, cj_top = tilemap.tile_cell(w, w.gx0 * size, w.gy0 * size)     # the window's north-west cell
+    i0, i1 = ci0, ci0 + w.cols * size
+    j0, j1 = cj_top - w.rows * size + 1, cj_top + 1
+    ext_x, ext_y = inp.extent
+    west = w.gx0 > 0
+    north = w.gy0 > 0                       # smaller gy is north
+    east = (w.gx0 + w.cols) * size < ext_x
+    south = (w.gy0 + w.rows) * size < ext_y
+    for j in range(n):
+        # 2D north is the larger row index j (north up in 3D)
+        if (j >= j1 and north) or (j < j0 and south):
+            continue
+        row = classes[j]
+        inside_rows = j0 <= j < j1
+        for i in range(n):
+            if inside_rows and i0 <= i < i1:
+                continue
+            if (i < i0 and west) or (i >= i1 and east):
+                continue
+            row[i] = WATER
 
 
 def _plateaus(classes: List[List[int]], explained: Optional[List[List[bool]]] = None) -> List[List[bool]]:
