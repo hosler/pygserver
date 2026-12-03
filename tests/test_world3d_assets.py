@@ -125,7 +125,7 @@ SHAPE_HEIGHTS = {"figure.3ds": (1.7, 1.9), "tower.3ds": (11.0, 14.0), "house.3ds
                  "wall.3ds": (0.8, 1.2), "signpost.3ds": (2.0, 2.6),
                  # shapes of a world derived from 2D tiles
                  "bush.3ds": (0.8, 1.1), "boulder.3ds": (0.6, 1.0), "sign.3ds": (1.2, 1.6), "chest.3ds": (0.6, 1.0),
-                 "marker.3ds": (0.05, 0.2), "blocker.3ds": (0.7, 1.1), "house2.3ds": (4.5, 6.0),
+                 "marker.3ds": (0.05, 0.2), "blocker.3ds": (0.7, 1.1), "curb.3ds": (0.7, 1.0), "house2.3ds": (4.5, 6.0),
                  "house3.3ds": (5.0, 6.5), "house4.3ds": (3.0, 4.5)}
 
 
@@ -172,7 +172,7 @@ def test_write_assets_writes_only_the_fixed_names(tmp_path, monkeypatch):
 
 
 DERIVED_SHAPES = ("bush.3ds", "boulder.3ds", "sign.3ds", "chest.3ds", "marker.3ds", "blocker.3ds",
-                  "house2.3ds", "house3.3ds", "house4.3ds")
+                  "curb.3ds", "house2.3ds", "house3.3ds", "house4.3ds")
 
 
 def test_the_derived_world_shapes_are_all_generated_and_small():
@@ -189,6 +189,12 @@ def test_the_house_variants_share_the_footprint_the_derive_scales():
         assert 3.0 <= shape.bounds_max[0] <= 3.6 and -3.6 <= shape.bounds_min[0] <= -3.0, name
         assert 2.5 <= shape.bounds_max[1] <= 3.3 and -3.3 <= shape.bounds_min[1] <= -2.5, name
         assert abs(shape.bounds_min[2]) < 1e-5, name
+
+
+def test_the_curb_fills_its_unit_square_so_a_fitted_run_is_one_solid_wall():
+    shape = client_three_ds().parse_3ds(assets()["curb.3ds"])
+    assert tuple(shape.bounds_min[:2]) == pytest.approx((-0.5, -0.5)) and tuple(shape.bounds_max[:2]) == pytest.approx((0.5, 0.5))
+    assert abs(shape.bounds_min[2]) < 1e-5
 
 
 def test_the_marker_is_flat_and_carries_a_transparency_chunk():

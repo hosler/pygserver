@@ -359,7 +359,7 @@ tiles (four shapes, scaled to the footprint, on flattened ground; a mass with
 rock round it instead of open ground stays terrain, a rock plateau), the
 classic big tree, bushes, rocks and vases from the reference client's 2 x 2 tile
 patterns, walls from one- and two-tile lines (a ragged fence ring is cut into
-straight runs) and a post cluster for other small blockers. Every object is
+straight runs) and a low stone curb for other small blockers. Every object is
 placed on the derived ground. The tool below prints
 the count of each kind and what the cap or a slope dropped.
 `world3dfile` is ignored. A gmap that is not listed in `gmaps` or cannot be

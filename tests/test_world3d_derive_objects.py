@@ -81,12 +81,28 @@ def test_the_ground_under_a_house_is_one_level_and_the_house_stands_on_it():
 
 
 def test_a_blocking_mass_at_the_water_is_a_cliff_not_a_house():
-    s = seg(blocks=[(20, 20, 4, 4)], water=[(10, 14, 20, 6)])      # every tile within four of the water
+    s = seg(blocks=[(20, 20, 4, 4)], water=[(4, 14, 56, 6)])       # every tile within four of the sea (a body of 336 tiles: not a pond)
     rec = recognise(s)
     assert not rec.objects
     assert rec.report.natural == 16
     d = derive.derive(DeriveInput(Window(0, 0, 1, 1), {(0, 0): s}))
     assert d.plateau_cells == 16                               # the terrain keeps it as a plateau
+
+
+def test_a_mass_beside_a_pond_is_a_building_but_only_the_pond_edge_is_cliff():
+    s = seg(blocks=[(20, 20, 8, 6)], water=[(18, 10, 10, 8)])      # 80 water tiles: a pond; the mass is two tiles off it
+    rec = recognise(s)
+    house, = of(rec, "house")
+    assert house.footprint == (20, 20, 8, 6) and rec.report.natural == 0
+    sea = recognise(seg(blocks=[(20, 20, 8, 6)], water=[(4, 10, 56, 8)]))     # the same mass beside a 448 tile sea
+    assert not of(sea, "house") and sea.report.natural == 16      # its two rows within four tiles of the sea
+
+
+def test_a_doorway_cover_and_a_leftover_block_are_low_stone_curbs_not_post_clusters():
+    feats = do.Features(links=[do.LinkFeature(23, 25, 2, 1, "inside.nw", "30", "40")])
+    rec = recognise(seg(blocks=[(20, 20, 8, 6), (40, 40, 1, 1)]), feats)
+    blockers = of(rec, "blocker")
+    assert blockers and {o.shape for o in blockers} == {"curb.3ds"}
 
 
 def test_a_long_hall_is_cut_into_houses_of_at_most_twelve_tiles():
@@ -333,7 +349,7 @@ def test_a_blocking_doorway_is_covered_by_a_post_cluster_and_the_house_ends_abov
 
 def _shore_with_mass(mass_y):
     """A pond (rows 10..13) with its four-tile cliff band below it (rows 14..17) and a 6 x 4 mass at ``mass_y``."""
-    return seg(blocks=[(10, 14, 30, 4), (20, mass_y, 6, 4)], water=[(10, 10, 30, 4)])
+    return seg(blocks=[(4, 14, 56, 4), (20, mass_y, 6, 4)], water=[(4, 10, 56, 4)])
 
 
 def test_a_mass_pressed_against_the_cliff_band_is_a_ledge_and_one_in_the_open_is_a_house():
@@ -485,3 +501,37 @@ def test_the_funtimes_gmap_has_no_box_over_a_walkable_tile():
         i, j = tilemap.tile_cell(inp.window, *t)
         return max(d.heights[j + dj][i + di] for di in (0, 1) for dj in (0, 1)) == derive.H_PLATEAU
     assert {t for t in missed if not rock(t)} == set() and len(d.objects) <= do.MAX_DERIVED_OBJECTS
+
+
+# -- the pond rule never shortens the sea's reach, and a curb never reaches past blocking tiles ---------------
+
+
+def _grid_of(segment):
+    return do._Grid(Window(0, 0, 1, 1), {(0, 0): segment})
+
+
+def test_a_pond_does_not_cut_the_seas_reach_short():
+    s = seg(water=[(0, 10, 6, 41), (7, 30, 1, 1)])           # a sea on the border and a one tile pond two tiles off it
+    near = _grid_of(s).shore(do.SHORE)
+    assert near[30][9] and near[30][5 + do.SHORE] and not near[30][6 + do.SHORE + 1]
+
+
+def test_water_touching_the_window_border_is_sea_whatever_its_size_and_corner_touching_bodies_join():
+    border = seg(water=[(0, 20, 5, 10)])                     # 50 tiles on the border
+    assert _grid_of(border)._ponds() == set()
+    two = seg(water=[(20, 20, 10, 10), (30, 30, 10, 10)])    # 100 + 100 tiles meeting at a corner: one body of 200
+    assert _grid_of(two)._ponds() == set()
+    lone = seg(water=[(20, 20, 10, 10)])
+    assert len(_grid_of(lone)._ponds()) == 100
+
+
+def test_every_curb_box_lies_inside_blocking_tiles_beside_a_doorway_and_house_trim():
+    blocks = [(10, 10, 6, 5), (17, 10, 6, 5), (10, 15, 6, 1), (17, 15, 4, 1), (30, 30, 1, 1), (33, 30, 3, 2)]
+    s = seg(blocks=blocks)
+    feats = do.Features(links=[do.LinkFeature(16, 14, 1, 2, "inside.nw", "30", "40")])
+    rec = recognise(s, feats)
+    curbs = [o for o in rec.objects if o.shape == "curb.3ds"]
+    assert curbs
+    over, _ = boxes_against_tiles(Window(0, 0, 1, 1), curbs,
+                                  lambda x, y: s.types[y * 64 + x] in do.BLOCKING_TYPES)
+    assert over == set()

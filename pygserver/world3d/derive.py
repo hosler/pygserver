@@ -58,7 +58,7 @@ from .derive_objects import Features
 from .tilemap import GRID_SQUARES, Window
 
 #: Bump when the output for the same input changes: it is part of the cache key.
-DERIVE_VERSION = 5
+DERIVE_VERSION = 6
 
 GROUND, WATER, LAVA, SWAMP, BLOCK, BORDER = range(6)
 CLASS_NAMES = ("ground", "water", "lava", "swamp", "block", "border")

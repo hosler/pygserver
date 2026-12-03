@@ -33,7 +33,7 @@ What is recognised, in priority order (the order a 900 object cap drops from the
    near. A run of bushes in one row is one stretched hedge.
 7. ``wall``: what is left of a blocking mass after the rectangles, when it is a line of one or
    two tiles (fences, low walls, hedges): wall pieces along it.
-8. ``blocker``: any other small blocking leftover (a post cluster on a low stone footing). The tile data
+8. ``blocker``: any other small blocking leftover (a low stone curb). The tile data
    cannot tell a stump from a rock here, so it does not try. A ragged line of leftovers (a fence ring,
    a dotted hedge) is cut into straight runs of three tiles or more first, and each run is a wall.
 
@@ -48,7 +48,7 @@ Each object keeps the blocking tiles it explains (``ObjectSpec.tiles``), and :fu
 the collidable boxes equal those tiles, because the 3D client collides with shapes' bounding boxes and the
 server with the 2D tiles: every kind in :data:`FITTED_KINDS` is fitted exactly to a rectangle of its own
 tiles (a house to its footprint; houses take their trim within :data:`TRIM_REACH`), and the explained
-tiles no box covers get post clusters fitted to rectangles of them (``Cover x,y``). Tiles of an object
+tiles no box covers get low stone curbs fitted to rectangles of them (``Cover x,y``). Tiles of an object
 that is dropped (the cap, a slope) are no longer explained: the terrain raises them.
 """
 from __future__ import annotations
@@ -76,6 +76,10 @@ TYPE_WATER = 11
 TYPE_LAVA = 12
 #: Blocking tiles this close (Chebyshev) to water, lava or a missing segment are natural cliff.
 SHORE = 4
+#: A body of water smaller than this many tiles (a pond) only makes the tiles right at its edge cliff (SHORE_POND):
+#: the masses round a pond are buildings and walls, and a four tile band of bare rock there read as a plateau.
+POND_TILES = 200
+SHORE_POND = 1
 #: A blocking mass is a settlement only when at least this share of the ground around it (4-neighbours,
 #: counting walkable ground, other unexplained blocking tiles and water; tiles an object took are left
 #: out) is walkable, and at most HOUSE_MAX_CLIFF of the counted tiles are shore cliff.
@@ -94,7 +98,7 @@ SIGN_LABEL_MAX = 40
 HOUSE_SHAPES = ("house.3ds", "house2.3ds", "house3.3ds", "house4.3ds")
 SHAPE = {"door": "marker.3ds", "sign": "sign.3ds", "chest": "chest.3ds", "tree": "tree.3ds",
          "boulder": "boulder.3ds", "bush": "bush.3ds", "vase": "blocker.3ds", "wall": "wall.3ds",
-         "blocker": "blocker.3ds"}
+         "blocker": "curb.3ds"}
 
 # Tile id patterns, (top-left, bottom-left, top-right, bottom-right): the reference client's order
 # (pyreborn/liftobjects.py: the entries are (0,0), (0,1), (1,0), (1,1) as (dx, dy)).
@@ -255,15 +259,31 @@ class _Grid:
         return tilemap.world_to_3d(self.window, tx + self.x0, ty + self.y0)
 
     def shore(self, limit: int) -> List[List[bool]]:
-        """True where the Chebyshev distance to water, lava or a missing tile is at most ``limit``."""
-        seaish = [[t in (TYPE_WATER, TYPE_LAVA) or t == -1 for t in row] for row in self.types]
-        dist = [[-1] * self.w for _ in range(self.h)]
-        queue = deque()
+        """True where the Chebyshev distance to the sea (water or lava that is not a pond, or a missing tile)
+        is at most ``limit``, or to a pond (see :meth:`_ponds`) at most SHORE_POND. Two passes, OR-ed, so a
+        pond's short reach never cuts the sea's spread short."""
+        pond = self._ponds()
+        sea_src, pond_src = [], []
         for ty in range(self.h):
             for tx in range(self.w):
-                if seaish[ty][tx]:
-                    dist[ty][tx] = 0
-                    queue.append((tx, ty))
+                t = self.types[ty][tx]
+                if t in (TYPE_WATER, TYPE_LAVA):
+                    (pond_src if (tx, ty) in pond else sea_src).append((tx, ty))
+                elif t == -1:
+                    sea_src.append((tx, ty))
+        near = self._spread(sea_src, limit)
+        for ty, row in enumerate(self._spread(pond_src, min(limit, SHORE_POND))):
+            for tx, v in enumerate(row):
+                if v:
+                    near[ty][tx] = True
+        return near
+
+    def _spread(self, sources: List[Tuple[int, int]], limit: int) -> List[List[bool]]:
+        dist = [[-1] * self.w for _ in range(self.h)]
+        queue = deque()
+        for tx, ty in sources:
+            dist[ty][tx] = 0
+            queue.append((tx, ty))
         while queue:
             tx, ty = queue.popleft()
             d = dist[ty][tx]
@@ -276,6 +296,31 @@ class _Grid:
                         dist[ny][nx] = d + 1
                         queue.append((nx, ny))
         return [[d >= 0 for d in row] for row in dist]
+
+    def _ponds(self) -> Set[Tuple[int, int]]:
+        """Water tiles of the bodies (8-connected) smaller than POND_TILES that do not touch the window's
+        border: water that reaches the border goes on past the window and is sea whatever its size."""
+        seen: Set[Tuple[int, int]] = set()
+        out: Set[Tuple[int, int]] = set()
+        for ty in range(self.h):
+            for tx in range(self.w):
+                if self.types[ty][tx] not in (TYPE_WATER, TYPE_LAVA) or (tx, ty) in seen:
+                    continue
+                body, stack = [], [(tx, ty)]
+                seen.add((tx, ty))
+                while stack:
+                    x, y = stack.pop()
+                    body.append((x, y))
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            n = (x + dx, y + dy)
+                            if self.inside(*n) and n not in seen and self.types[n[1]][n[0]] in (TYPE_WATER, TYPE_LAVA):
+                                seen.add(n)
+                                stack.append(n)
+                edge = any(x in (0, self.w - 1) or y in (0, self.h - 1) for x, y in body)
+                if len(body) < POND_TILES and not edge:
+                    out.update(body)
+        return out
 
 
 # -- slopes ---------------------------------------------------------------------------------------------------
@@ -630,7 +675,7 @@ def recognise(window: Window, segments: dict, features: Optional[Features] = Non
 #: Kinds whose shape is fitted to a rectangle of their own blocking tiles (_cover_tiles). Signs keep their board
 #: (stretched over two tiles it would be a block) and doors are flat: their tiles get covers instead.
 FITTED_KINDS = ("house", "tree", "boulder", "bush", "vase", "wall", "blocker", "chest")
-COVER_SHAPE = "blocker.3ds"
+COVER_SHAPE = "curb.3ds"
 _SHAPE_BOUNDS: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {}
 
 
@@ -659,7 +704,7 @@ def _cover_tiles(grid: _Grid, col: _Collector) -> None:
     Each fitted object (FITTED_KINDS) is scaled and placed so its shape's box is exactly a rectangle of its own
     blocking tiles: a house its footprint, the rest the largest rectangle of their tiles (a tree whose tiles are
     much longer one way first becomes a row of trees). Every blocking tile an object explains that its box does
-    not cover (a house's trim, a doorway, a sign's tiles, a tree's ragged rows) is covered by a post cluster
+    not cover (a house's trim, a doorway, a sign's tiles, a tree's ragged rows) is covered by a stone curb
     (COVER_SHAPE) fitted to a rectangle of such tiles, the fewest rectangles found largest first. So no box
     reaches past a blocking tile (to float precision) and every explained blocking tile is under one."""
     trees: List[ObjectSpec] = []
@@ -953,7 +998,7 @@ def _building_pass(grid: _Grid, col: _Collector, comp: List[Tuple[int, int]],
                     cells.difference_update((rx + i, ry + j) for i in range(rw) for j in range(rh))
         if not cells:
             continue
-        # irregular or small: one post cluster per 3 x 3 block that holds at least three leftover tiles
+        # irregular or small: one curb per 3 x 3 block that holds at least three leftover tiles
         cx_min, cy_min = min(c[0] for c in cells), min(c[1] for c in cells)
         cx_max, cy_max = max(c[0] for c in cells), max(c[1] for c in cells)
         for by in range(cy_min, cy_max + 1, 3):

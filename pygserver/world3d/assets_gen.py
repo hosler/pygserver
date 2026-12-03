@@ -642,6 +642,18 @@ def _blocker() -> Model3ds:
     return m
 
 
+def _curb() -> Model3ds:
+    """A low solid stone wall segment: the shape of a run of blocking tiles the tiles do not name (a footing, a
+    step, the trim along a house). It fills its unit square, so the derive stretches it over a whole rectangle of
+    tiles and a run reads as one wall instead of a cluster of posts per tile."""
+    m = Model3ds()
+    m.material("stone", "stone.png")
+    s = m.mesh("curb", "stone")
+    s.box(-0.5, 0.5, -0.5, 0.5, 0.0, 0.78, 1.0)
+    s.box(-0.5, 0.5, -0.5, 0.5, 0.78, 0.86, 1.0)                      # capstone course
+    return m
+
+
 def _hip_roof(r: Mesh, ox: float, oy: float, eave: float, peak: float, ridge: float) -> None:
     """A hip roof over a 2 ox by 2 oy rectangle; the ridge runs along x from -ridge to +ridge."""
     r.quad([(-ox, -oy, eave), (ox, -oy, eave), (ridge, 0, peak), (-ridge, 0, peak)],
@@ -746,7 +758,7 @@ SHAPES: Dict[str, Callable[[], Model3ds]] = {
     "tower.3ds": _tower, "house.3ds": _house, "crate.3ds": _crate, "signpost.3ds": _signpost,
     "tree.3ds": _tree, "lantern.3ds": _lantern, "wall.3ds": _wall, "figure.3ds": _figure,
     "bush.3ds": _bush, "boulder.3ds": _boulder, "sign.3ds": _sign, "chest.3ds": _chest,
-    "marker.3ds": _marker, "blocker.3ds": _blocker, "house2.3ds": _house_cottage,
+    "marker.3ds": _marker, "blocker.3ds": _blocker, "curb.3ds": _curb, "house2.3ds": _house_cottage,
     "house3.3ds": _house_timber, "house4.3ds": _house_block,
 }
 
