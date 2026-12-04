@@ -25,6 +25,8 @@ pygserver's own format (the reference server has no 3D side). One JSON object::
       "weapons3d": ["DayNight3D"],     optional: weapons pushed over the 3D text channel
       "water": [{"name": "Pond", "center": [x, y], "size": [sx, sy], "surface": z, "depth": 2,
                  "textures": ["water"], "opacity": 0.6}]       optional, see below
+      "replicators": [{"name": "Meadow", "kind": "DynamicGrassReplicator", "shapes": "tuft.png",
+                       "box": [x0, y0, x1, y1], "radius": 5, "count": [9, 12]}]   optional, see below
     }
 
 ``weapons3d`` names weapons (as the server's weapon files name them) whose compiled GS2 code the
@@ -45,6 +47,17 @@ shore; missing ones stay empty), ``submerge`` (up to two), ``liquidtype`` (0..25
 ``ignoreterrain``. Names are unique. The wire layout rests on a static read of the reference
 engine reproduction and has not been seen by a real client (see
 ``reborn_protocol.link3d.objects.write_water_block_update``).
+
+``replicators`` list ground cover the client grows itself (at most ``MAX_REPLICATORS``). ``box`` is
+the area in whole metres, ``[x0, y0, x1, y1]`` with x0 < x1 and y0 < y1: the client grows cover in its
+8 m cells whose corner lies in it (so pieces reach up to 4 m past the edge). ``kind`` is
+``DynamicGrassReplicator`` (default), ``DynamicGrass`` or ``DynamicShapeReplicator``; ``shapes`` the
+texture names (grass) or shape names (comma separated bare names). Optional: ``radius`` 1..64 cells
+(default 5), ``count`` [min, max] pieces a cell (max 100 grass, 20 shapes; default [9, 12]), ``scale``
+[min, max] (uniform, default [1, 1]), ``z`` [lo, hi] metres the ground must lie in, ``slope`` the
+steepest ground in degrees (0..90, default 30), ``offsetz``, ``seed`` (default: the list position).
+The wire layout and what the client does with each field rest on third-party lab notes; no real
+client has been shown this server's bytes.
 
 Grid square (i, j) is at world x = (i - 128) * squaresize, y = (j - 128) * squaresize, so the
 world is centred on the origin and a position in metres is the same in every list below.
@@ -91,8 +104,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from reborn_protocol.link3d.limits import (MAX_NAME_BYTES, MAX_SHAPE_BYTES, MAX_SQUARE_SIZE, MIN_SQUARE_SIZE)
 from reborn_protocol.link3d import textproto
-from reborn_protocol.link3d.scene import (MAX_WATERS, Scene, SceneObject, SkySpec, SunSpec, TerrainSpec, WaterSpec,
-                                          validate_object, validate_scene, validate_water)
+from reborn_protocol.link3d.scene import (MAX_REPLICATORS, MAX_WATERS, ReplicatorSpec, Scene, SceneObject, SkySpec,
+                                          SunSpec, TerrainSpec, WaterSpec, validate_object, validate_replicator,
+                                          validate_scene, validate_water)
 from reborn_protocol.link3d.terrain import GRID, TerrainBuildError
 
 #: Largest world file read (an explicit 256 x 256 heightmap is well under 1 MiB of JSON).
@@ -575,6 +589,53 @@ def _water(v: Any, terrain: Optional[TerrainSpec], half: float, min_z: float, ma
     return out
 
 
+def _replicators(v: Any) -> List[ReplicatorSpec]:
+    if not isinstance(v, list) or len(v) > MAX_REPLICATORS:
+        raise World3DError("replicators must be a list of at most %d entries" % MAX_REPLICATORS)
+    out: List[ReplicatorSpec] = []
+    names = set()
+    for i, raw in enumerate(v):
+        where = "replicator %d" % i
+        o = _obj(where, raw, ("name", "box", "shapes"),
+                 ("kind", "radius", "count", "scale", "z", "slope", "offsetz", "seed"))
+        name = _text(where + " name", o["name"], MAX_NAME_BYTES)
+        if not name or name.lower() in names:
+            raise World3DError("%s name must be non-empty and unique" % where)
+        names.add(name.lower())
+        box = o["box"]
+        if not isinstance(box, list) or len(box) != 4:
+            raise World3DError("%s box must be [x0, y0, x1, y1]" % where)
+        x0, y0, x1, y1 = (_int("%s box" % where, c, -32767, 32767) for c in box)
+        if x0 >= x1 or y0 >= y1:
+            raise World3DError("%s box must have x0 < x1 and y0 < y1" % where)
+        count = _vec(where + " count", o.get("count", [9, 12]), 2, 0.0, 100.0)
+        scale = _vec(where + " scale", o.get("scale", [1.0, 1.0]), 2, 0.0, MAX_SCALE)
+        zr = o.get("z", [-32767, 32767])
+        if not isinstance(zr, list) or len(zr) != 2:
+            raise World3DError("%s z must be [lo, hi]" % where)
+        z0, z1 = (_int("%s z" % where, c, -32767, 32767) for c in zr)
+        if z0 >= z1:
+            raise World3DError("%s z must have lo < hi" % where)
+        spec = ReplicatorSpec(
+            ("cover", i), kind=_text(where + " kind", o.get("kind", "DynamicGrassReplicator"), 32), name=name,
+            position=((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0), seed=_int(where + " seed", o.get("seed", i), 0, (1 << 31) - 1),
+            shape_files=_text(where + " shapes", o["shapes"], 255),
+            radius=_int(where + " radius", o.get("radius", 5), 1, 64),
+            min_objects=int(count[0]), max_objects=int(count[1]),
+            box_min=(x0, y0, z0), box_max=(x1, y1, z1),
+            scale_min=(scale[0],) * 3, scale_max=(scale[1],) * 3,
+            offset_z=_num(where + " offsetz", o.get("offsetz", 0.0), -1000.0, 1000.0),
+            allowed_slope=_int(where + " slope", o.get("slope", 30), 0, 90))
+        if count[0] != int(count[0]) or count[1] != int(count[1]) or count[0] > count[1]:
+            raise World3DError("%s count must be two whole numbers, min <= max" % where)
+        try:
+            validate_replicator(spec)
+        except ValueError as exc:
+            raise World3DError("%s: %s" % (where, exc)) from None
+        out.append(spec)
+    return out
+
+
 def _no_constants(name: str) -> Any:
     raise World3DError("non-finite number %s" % name)
 
@@ -588,7 +649,7 @@ def parse_world3d(text: str, mod_time: int = 0) -> World3DDef:
     except (ValueError, RecursionError) as exc:   # JSON syntax, too many digits, too deep
         raise World3DError("not valid JSON: %s" % str(exc)[:120]) from None
     w = _obj("world", data, ("spawn",), ("terrain", "sun", "sky", "objects", "camera", "playershape", "groundspawn",
-                                       "weapons3d", "water"))
+                                       "weapons3d", "water", "replicators"))
     terrain = None
     half, lo, hi = 1024.0, 0.0, 0.0
     if "terrain" in w:
@@ -608,6 +669,7 @@ def parse_world3d(text: str, mod_time: int = 0) -> World3DDef:
                   player_shape=_file_name("playershape", w.get("playershape", ""), MAX_SHAPE_BYTES))
     min_z, max_z = lo - 100.0, hi + 1000.0
     scene.waters = _water(w.get("water", []), terrain, half, min_z, max_z)
+    scene.replicators = _replicators(w.get("replicators", []))
     sx, sy, sz = scene.spawn
     if abs(sx) > half or abs(sy) > half or not min_z <= sz <= max_z:
         raise World3DError("spawn is outside the terrain")

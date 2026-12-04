@@ -355,6 +355,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
         print("water: %s, %g x %g m at (%.1f, %.1f), surface %.1f m, depth %g m, textures %s"
               % (k.name, k.extent[0], k.extent[1], k.position[0], k.position[1], k.surface_height, k.extent[2],
                  ", ".join(n for n in k.textures if n) or "(none)"))
+    for k in sc.replicators:
+        print("replicator: %s %s, box x %d..%d y %d..%d z %d..%d, radius %d, %d..%d a cell, textures/shapes %s"
+              % (k.name, k.kind, k.box_min[0], k.box_max[0], k.box_min[1], k.box_max[1], k.box_min[2], k.box_max[2],
+                 k.radius, k.min_objects, k.max_objects, k.shape_files))
     print("weapons3d: %s" % (", ".join(d.weapons3d) or "(none)"))
     print("spawn: %.1f, %.1f, %.1f; camera offset %s; player shape: %s"
           % (*sc.spawn, tuple(sc.camera_offset), sc.player_shape or "(none)"))
@@ -412,6 +416,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
         for n in (*k.textures, *k.submerge_textures):
             if n:
                 need_texture(n, 'water "%s"' % k.name)
+    for k in sc.replicators:
+        for n in k.shape_files.split(","):
+            if n.strip():
+                if k.kind == "DynamicShapeReplicator":
+                    need_shape(n.strip(), 'replicator "%s"' % k.name)
+                else:
+                    need_texture(n.strip(), 'replicator "%s"' % k.name)
     # weapons3d: each name must be a weapon file the server would load from <root>/weapons.
     weapons = _weapon_names(root / "weapons")
     for n in d.weapons3d:
@@ -620,6 +631,14 @@ def cmd_derive(args: argparse.Namespace) -> int:
     print("materials: " + ", ".join("%s %d" % (n, c) for n, c in zip(sc.terrain.material_names, counts)))
     print("time: %.3f s (%s)" % (seconds, "cache hit" if hit else "derived"))
     print("objects in the scene: %d" % len(sc.objects))
+    if d is not None and d.cover is not None:
+        c = d.cover
+        print("ground cover: %d replicators over %d of %d usable 8 m cells; %d of %d grass tiles inside the boxes "
+              "(%d near objects; %d usable cells left bare by the cap)"
+              % (len(c.rects), c.covered_cells, c.usable_cells, c.covered_grass, c.grass_tiles,
+                 c.object_tiles, c.dropped_for_cap))
+    else:
+        print("ground cover: %d replicators" % len(sc.replicators))
     if d is not None and d.object_report is not None:
         for line in d.object_report.lines():
             print(line)

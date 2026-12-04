@@ -55,7 +55,7 @@ def cache_key(plan: derive.Plan, config: Any, world: Any) -> Optional[str]:
             h.update(str(p).encode("utf-8", "surrogatepass") + b"\0")
 
     add("derive", derive.DERIVE_VERSION, plan.kind, plan.name, plan.window.spec(), plan.start,
-        sorted(plan.path_tiles), plan.extent)
+        sorted(plan.path_tiles), plan.extent, bool(getattr(config, "world3dgrass", True)))
     for cell, name in sorted(plan.cells.items()):
         path = level_file(world, name)
         if path is None:

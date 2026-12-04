@@ -47,3 +47,37 @@ def test_a_server_dir_with_the_generated_assets_logs_nothing(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="pygserver.world3d"):
         warn_missing_assets(server, scene)
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def _cover_scene(shapes, kind="DynamicGrassReplicator"):
+    import json
+    from pygserver.world3d.config3d import parse_world3d
+    return parse_world3d(json.dumps({"sun": {}, "sky": {}, "spawn": [0, 0, 1], "replicators": [
+        {"name": "Meadow", "kind": kind, "box": [0, 0, 8, 8], "shapes": shapes}]})).scene
+
+
+def test_a_grass_texture_the_folders_lack_is_reported_until_it_is_there(tmp_path):
+    (tmp_path / "world").mkdir()
+    server, _ = _server(tmp_path)
+    scene = _cover_scene("tuft.png")
+    assert "tuft" in server.filesystem.missing_3d_files(scene)
+    (tmp_path / "assets3d").mkdir()
+    (tmp_path / "assets3d" / "tuft.png").write_bytes(b"\x89PNG")
+    server.filesystem = FileSystem(server, str(tmp_path))
+    assert "tuft" not in server.filesystem.missing_3d_files(scene)
+
+
+def test_a_shape_replicators_names_are_checked_as_shapes(tmp_path):
+    (tmp_path / "world").mkdir()
+    server, _ = _server(tmp_path)
+    scene = _cover_scene("rock.3ds, bush.3ds", kind="DynamicShapeReplicator")
+    missing = server.filesystem.missing_3d_files(scene)
+    assert "rock.3ds" in missing and "bush.3ds" in missing
+
+
+def test_the_startup_warning_names_the_missing_grass_texture(tmp_path, caplog):
+    (tmp_path / "world").mkdir()
+    server, _ = _server(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="pygserver.world3d"):
+        warn_missing_assets(server, _cover_scene("tuft.png"))
+    assert any("tuft" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)

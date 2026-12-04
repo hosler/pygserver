@@ -59,6 +59,21 @@ def encode_png(width: int, height: int, rgb: bytes) -> bytes:
             + _chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + _chunk(b"IEND", b""))
 
 
+def encode_png_rgba(width: int, height: int, rgba: bytes) -> bytes:
+    """An 8-bit RGBA, non-interlaced PNG from ``rgba`` (``width * height * 4`` bytes, top row first); Sub
+    filter like :func:`encode_png`."""
+    if width < 1 or height < 1 or len(rgba) != width * height * 4:
+        raise ValueError("pixel data does not match the size")
+    stride = width * 4
+    raw = bytearray()
+    for y in range(height):
+        row = rgba[y * stride:(y + 1) * stride]
+        raw.append(1)
+        raw += bytes((row[i] - (row[i - 4] if i >= 4 else 0)) & 0xFF for i in range(stride))
+    return (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + _chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + _chunk(b"IEND", b""))
+
+
 # -- seeded, wrapping noise --------------------------------------------------------------------
 
 
@@ -259,6 +274,52 @@ def _water(seed: int, S: int = TEXTURE_SIZE) -> bytes:
         s = _speckle(x, y, seed + 2, 4)
         return (c[0] + glint + s, c[1] + glint + s, c[2] + glint * 0.8 + s)
     return _pixels(S, px)
+
+
+#: The ground-cover card (``derive_cover.TEXTURE``): a transparent square with a clump of grass blades that
+#: rise from the bottom edge and fan out upward (the client stands it upright, bottom at the ground).
+TUFT_SIZE = 128
+TUFT_BLADES = 15
+
+
+def _tuft(seed: int, S: int = TUFT_SIZE) -> bytes:
+    """RGBA pixels: ``TUFT_BLADES`` thin tapering blades, rooted along the bottom edge, leaning outward
+    and bending a little, in a few greens near the terrain grass, dark at the root and lighter at the tip."""
+    blades = []
+    for k in range(TUFT_BLADES):
+        u = (k + 0.5) / TUFT_BLADES * 2 - 1                              # -1 .. 1 across the clump
+        root = S * (0.5 + 0.30 * u + 0.05 * (_hash01(k, 0, seed) - 0.5))
+        height = S * (0.95 - 0.40 * abs(u) ** 1.5) * (0.85 + 0.15 * _hash01(k, 1, seed))
+        lean = u * 0.45 + (_hash01(k, 2, seed) - 0.5) * 0.25               # sideways drift per unit height
+        bend = (_hash01(k, 3, seed) - 0.5) * 0.35 + u * 0.15
+        width = S * (0.032 + 0.016 * _hash01(k, 4, seed))
+        tone = (_hash01(k, 5, seed) - 0.5) * 2
+        blades.append((_hash01(k, 6, seed), root, height, lean, bend, width, tone))
+    blades.sort()                                                        # a stable back-to-front order
+    cover = [0.0] * (S * S)
+    shade = [0.0] * (S * S)
+    tint = [0.0] * (S * S)
+    for _, root, height, lean, bend, width, tone in blades:
+        for y in range(S):
+            t = (S - 1 - y + 0.5) / height
+            if not 0.0 <= t <= 1.0:
+                continue
+            cx = root + height * (lean * t + bend * t * t)
+            half = width * (1.0 - t ** 1.3) + 0.35                        # tapers to a point
+            for x in range(max(int(cx - half - 1), 0), min(int(cx + half + 2), S)):
+                edge = min(max(half - abs(x + 0.5 - cx) + 0.5, 0.0), 1.0)    # one pixel of soft edge
+                i = y * S + x
+                if edge > 0.0 and edge >= cover[i] * 0.999:
+                    cover[i], shade[i], tint[i] = max(edge, cover[i]), t, tone
+    out = bytearray()
+    for y in range(S):
+        for x in range(S):
+            i = y * S + x
+            r, g, b = _mix((42.0, 84.0, 27.0), (132.0, 180.0, 62.0), shade[i] ** 1.2)
+            n = _speckle(x, y, seed + 3, 5) + tint[i] * 9
+            out += bytes((min(max(int(r + n * 0.7 + 0.5), 0), 255), min(max(int(g + n + 0.5), 0), 255),
+                          min(max(int(b + n * 0.4 + 0.5), 0), 255), int(cover[i] * 255 + 0.5)))
+    return bytes(out)
 
 
 ZENITH = (62.0, 112.0, 206.0)
@@ -770,6 +831,7 @@ def build_assets(seed: int = 1) -> Dict[str, bytes]:
                      ("stone", _stone), ("roof", _roof), ("leaves", _leaves), ("plaster", _plaster), ("water", _water)):
         size = TERRAIN_TEXTURE_SIZE if name in TERRAIN_TEXTURES else TEXTURE_SIZE
         out[name + ".png"] = encode_png(size, size, fn(seed + len(out) * 101, size))
+    out["tuft.png"] = encode_png_rgba(TUFT_SIZE, TUFT_SIZE, _tuft(seed + len(out) * 101))
     sides = _sky_sides(seed + 900)
     for name, data in zip(("sky_fr", "sky_rt", "sky_bk", "sky_lf"), sides):
         out[name + ".png"] = data

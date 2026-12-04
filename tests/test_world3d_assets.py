@@ -43,6 +43,30 @@ def pixels(data):
     return w, h, pix
 
 
+def rgba(data):
+    """(width, height, pixels) of an 8-bit RGBA PNG written with the Sub filter (what the generator makes)."""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    at, idat, head = 8, b"", None
+    while at < len(data):
+        length, kind = struct.unpack(">I4s", data[at:at + 8])
+        body = data[at + 8:at + 8 + length]
+        if kind == b"IHDR":
+            head = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        at += 12 + length
+    w, h, depth, ctype = head[:4]
+    assert (depth, ctype) == (8, 6)
+    raw, stride, out = zlib.decompress(idat), w * 4, bytearray()
+    for y in range(h):
+        row = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        assert raw[y * (stride + 1)] == 1
+        for i in range(4, stride):
+            row[i] = (row[i] + row[i - 4]) & 0xFF
+        out += row
+    return w, h, bytes(out)
+
+
 def test_the_same_seed_gives_the_same_bytes_and_another_seed_another_texture():
     first = assets()
     again = assets_gen.build_assets(1)
@@ -57,6 +81,8 @@ def test_the_committed_files_are_what_the_generator_makes():
     for name, data in generated.items():
         if name.endswith(".3ds"):
             assert committed[name] == data, name
+        elif name == "tuft.png":
+            assert rgba(committed[name]) == rgba(data), name
         else:
             # zlib builds may differ in the compressed bytes: the pixels must not.
             assert pixels(committed[name]) == pixels(data), name
@@ -64,7 +90,7 @@ def test_the_committed_files_are_what_the_generator_makes():
 
 def test_every_png_is_square_and_terrain_textures_are_256():
     for name, data in assets().items():
-        if not name.endswith(".png"):
+        if not name.endswith(".png") or name == "tuft.png":
             continue
         w, h, pix = pixels(data)
         assert w == h and w in (128, 256) and len(pix) == w * h * 3, name
@@ -204,3 +230,24 @@ def test_the_marker_is_flat_and_carries_a_transparency_chunk():
     assert shape.bounds_max[2] <= 0.11 and shape.bounds_max[0] == pytest.approx(0.5) == -shape.bounds_min[0]
     assert b"\x50\xa0" in data                                # the .3ds material transparency chunk (0xA050)
     assert b"\x50\xa0" not in assets()["house.3ds"]          # shapes without it are byte for byte as before
+
+
+def test_the_tuft_is_a_transparent_card_of_blades_rising_from_the_bottom_edge():
+    w, h, pix = rgba(assets()["tuft.png"])
+    assert (w, h) == (128, 128) and len(pix) == w * h * 4
+    alpha = pix[3::4]
+    assert alpha[0] == 0 and alpha[w - 1] == 0                                  # the top corners are clear
+    bottom = alpha[(h - 1) * w:]
+    assert sum(1 for a in bottom if a > 128) > 10                               # blades are rooted at the bottom edge
+    top = alpha[:8 * w]
+    assert sum(1 for a in top if a > 128) < len(top) * 0.2                      # and thin out toward the top
+    assert 0.12 < sum(1 for a in alpha if a > 128) / len(alpha) < 0.5           # a tuft, not a block or dust
+    mid_bottom = (h - 2) * w + w // 2
+    assert pix[mid_bottom * 4 + 1] > pix[mid_bottom * 4] and pix[mid_bottom * 4 + 1] > pix[mid_bottom * 4 + 2]   # green
+    assert sum(1 for a in alpha if 0 < a < 255) > 100                           # soft edges for the cut-out
+    assert len(assets()["tuft.png"]) < 40_000
+
+
+def test_encode_png_rgba_refuses_a_wrong_sized_buffer():
+    with pytest.raises(ValueError):
+        assets_gen.encode_png_rgba(4, 4, b"\x00" * 48)

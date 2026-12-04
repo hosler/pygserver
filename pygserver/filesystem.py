@@ -219,12 +219,21 @@ class FileSystem:
 
     def missing_3d_files(self, scene) -> List[str]:
         """Names the 3D world uses (object and player shapes, terrain material textures, sky
-        textures) that the public folders cannot answer, in first-use order."""
+        textures, replicator shapes and cover textures) that the public folders cannot answer, in first-use
+        order."""
         shapes = [o.shape for o in scene.objects] + [scene.player_shape]
         textures = list(scene.terrain.material_names) if scene.terrain is not None else []
         textures += [t for t in scene.sky.textures.split(',')]
         for water in getattr(scene, 'waters', ()):
             textures += [*water.textures, *water.submerge_textures]
+        # Replicators name their files like world3d/tools.py validate does: a shape replicator's are shapes,
+        # every other kind's (grass) are card textures, asked for with their extension.
+        for rep in getattr(scene, 'replicators', ()):
+            names = [n.strip() for n in rep.shape_files.split(',') if n.strip()]
+            if rep.kind == 'DynamicShapeReplicator':
+                shapes += names
+            else:
+                textures += [n.rsplit('.', 1)[0] if '.' in n else n for n in names]
         missing: List[str] = []
         for name in shapes:
             if not name or name in missing:

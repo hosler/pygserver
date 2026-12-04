@@ -373,6 +373,31 @@ with the same validation as a world file. Inspect it with:
 python -m pygserver.world3d.tools derive <server dir> [--source gmap:x] [--window 0,0] [--no-cache] [--out world.json]
 ```
 
+#### Grass on the derived world
+
+```ini
+world3dgrass = true                 # default; false (also 0, no, off) sends no ground cover
+```
+
+A derived world also sends grass as replicator ghosts (`world3d/derive_cover.py`):
+the client grows the pieces itself in 8 m cells round its own object (radius 4
+cells, 49 to 100 small tufts a cell, the client lays them on a grid: at most
+8100 pieces in reach, about 2000 to 3500 in the meadows of `chicken`), and the server
+only says where. The map's walkable grass (ground, grass material, clear of
+doors, signs and chests; not water, sand, rock or a blocking tile) is cut into
+8 m cells (the client tests a box against a cell's corner only, so a box cannot
+cut through a cell), and a cell is used when at least 60 % of its 64 tiles are
+such grass (`MIN_CELL_GRASS`) and holds at most 4 sand or swamp tiles
+(`MAX_CELL_BARE`, so tufts stay off beaches); pieces of a used cell also land on
+its other tiles. The used cells are covered with disjoint rectangles, largest first, at
+most 16 (the scene's cap): each is one `DynamicGrassReplicator` whose box admits
+only those cells. On the `chicken` map that covers about 57 % of the grass. The
+card texture `tuft.png` is in `assets3d/`. The replicators are
+ghosted after the last scene object, so they never delay the first view. A
+hand-written `world3d.json` may list its own under `replicators` (see
+`world3d/config3d.py`). The wire layout and the client's rules rest on
+third-party lab notes; no real client has been shown these bytes.
+
 #### Cross-play between 2D and 3D clients
 
 ```ini

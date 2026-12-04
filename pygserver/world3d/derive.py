@@ -35,6 +35,8 @@ read through ``Level.tile_type_at`` as the 2D collision does):
   scene's cap, one block per connected area (its bounding box: land above the surface hides the
   extra), and over the cap again the largest ones.
 
+* ground cover (``world3dgrass``, :mod:`.derive_cover`): the walkable grass tiles cut into 8 m cells and
+  covered with up to 16 replicator boxes, written as the world file's ``replicators``;
 * objects: every object is placed with ``ground`` (the server adds the terrain height at its centre to
   the object's z), so none floats or sinks; names are made from world tile coordinates, so they are
   the same on every run.
@@ -53,12 +55,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from reborn_protocol import coords
 from reborn_protocol.link3d.scene import MAX_WATERS
 
-from . import derive_objects, tilemap
+from . import derive_cover, derive_objects, tilemap
 from .derive_objects import Features
 from .tilemap import GRID_SQUARES, Window
 
 #: Bump when the output for the same input changes: it is part of the cache key.
-DERIVE_VERSION = 6
+DERIVE_VERSION = 10
 
 GROUND, WATER, LAVA, SWAMP, BLOCK, BORDER = range(6)
 CLASS_NAMES = ("ground", "water", "lava", "swamp", "block", "border")
@@ -115,6 +117,8 @@ class DeriveInput:
     features: Optional[Features] = None
     #: False: terrain and water only
     objects: bool = True
+    #: False: no ground cover (``world3dgrass`` off); the world is then what version 6 made
+    grass: bool = True
 
 
 @dataclass
@@ -134,6 +138,7 @@ class Derived:
     objects: List[derive_objects.ObjectSpec] = field(default_factory=list)
     object_report: Optional[derive_objects.Report] = None
     edge_cells: int = 0                 # the rock ring past the map's edge (_extend_sea)
+    cover: Optional[derive_cover.Cover] = None      # the grass replicator boxes (derive_cover), None: off
 
 
 def classify(tile_type: int) -> int:
@@ -456,9 +461,21 @@ def derive(inp: DeriveInput) -> Derived:
             derive_objects.MAX_DERIVED_OBJECTS, ", ".join("%d %s" % (v, k) for k, v in rec.report.dropped.items())))
     i0, i1, j0, j1 = _window_cells(inp.window)
     on_map = sum(sum(row[max(i0, 0):max(i1, 0)]) for row in plateau[max(j0, 0):max(j1, 0)])
+    cover = None
+    if inp.grass:
+        ok, removed = derive_cover.grass_tiles(
+            classes, materials, plateau, GROUND, GRASS, objects, inp.window, derive_cover.TOLERATE_OBJECT_FOOT)
+        bare = [[classes[j][i] == SWAMP or (classes[j][i] == GROUND and materials[j][i] == SAND)
+                 for i in range(GRID_SQUARES)] for j in range(GRID_SQUARES)]
+        cover = derive_cover.plan(ok, bare=bare)
+        cover.object_tiles = removed
+        if cover.dropped_for_cap:
+            notes.append("grass cover over the cap of %d replicators: %d usable cells left bare"
+                         % (derive_cover.MAX_COVER, cover.dropped_for_cap))
     return Derived(inp.window, classes, heights, materials, rects, blocks, spawn,
                    time.perf_counter() - t0, on_map, notes, objects,
-                   rec.report if rec is not None else None, edge_cells=sum(map(sum, plateau)) - on_map)
+                   rec.report if rec is not None else None, edge_cells=sum(map(sum, plateau)) - on_map,
+                   cover=cover)
 
 
 def to_world_dict(d: Derived) -> Dict[str, Any]:
@@ -482,6 +499,8 @@ def to_world_dict(d: Derived) -> Dict[str, Any]:
         world["water"] = water
     if d.objects:
         world["objects"] = [o.as_dict() for o in d.objects]
+    if d.cover is not None and d.cover.rects:
+        world["replicators"] = derive_cover.world_entries(d.cover)
     return world
 
 
@@ -612,4 +631,5 @@ def load_input(plan: Plan, config: Any, world: Any) -> DeriveInput:
             features.signs.append(derive_objects.SignFeature(ox + int(sx), oy + int(sy), str(text)))
         for chest in level.get_chest_defs():
             features.chests.append(derive_objects.ChestFeature(ox + int(chest["x"]), oy + int(chest["y"])))
-    return DeriveInput(plan.window, segments, plan.start, plan.path_tiles, plan.extent, features)
+    return DeriveInput(plan.window, segments, plan.start, plan.path_tiles, plan.extent, features,
+                       grass=bool(getattr(config, "world3dgrass", True)))

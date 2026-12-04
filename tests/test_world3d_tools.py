@@ -47,7 +47,7 @@ def test_gen_assets_writes_the_set_and_nothing_else(tmp_path, capsys):
     assert run("gen-assets", out) == 0
     assert sorted(p.name for p in out.iterdir()) == sorted(assets())
     assert [p.name for p in tmp_path.iterdir()] == ["content"]
-    assert "wrote 34 files" in capsys.readouterr().out
+    assert "wrote %d files" % len(assets()) in capsys.readouterr().out
 
 
 def test_gen_assets_refuses_a_file_or_a_link_as_the_folder(tmp_path, capsys):

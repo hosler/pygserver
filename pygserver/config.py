@@ -389,6 +389,9 @@ class ServerConfig:
     world3dpathtiles: str = ""
     # Cross-play between 2D and 3D clients on a world derived from a gmap (world3d/bridge.py).
     world3dcrosssee: bool = False
+    # Grass the 3D client grows from replicator boxes on a world derived from a gmap or level
+    # (world3d/derive_cover.py). Default on; false sends none.
+    world3dgrass: bool = True
 
     # Player.cpp:701: `onlystaff` refuses every non-staff login and makes the
     # list server report HQ level 0 (ServerList.cpp:276,479).
@@ -605,6 +608,10 @@ class ServerConfig:
                             config.world3dpathtiles = scalar
                         elif key == 'world3dcrosssee':
                             config.world3dcrosssee = scalar.lower() == 'true'
+                        elif key == 'world3dgrass':
+                            # pygserver-only: no option of the reference's covers it; the usual false
+                            # spellings turn it off (the repo has no other default-on 3D option).
+                            config.world3dgrass = scalar.lower() not in ('false', '0', 'no', 'off')
                         elif key == 'villager_count':
                             # pygserver-only option: how many VillagerNPCs
                             # spawn on the start level (server.py:291).
@@ -805,6 +812,8 @@ class ServerConfig:
             lines.append(f"world3dfile = {self.world3dfile}")
         if self.world3dcrosssee:
             lines.append("world3dcrosssee = true")
+        if not self.world3dgrass:
+            lines.append("world3dgrass = false")
         for key in ('world3dsource', 'world3dwindow', 'world3dpathtiles'):
             if getattr(self, key) not in ("", "file"):
                 lines.append(f"{key} = {getattr(self, key)}")

@@ -160,6 +160,8 @@ class Session3D:
     #: order was made for.
     queue: List[SceneObject] = field(default_factory=list)
     queue_origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    #: Ground-cover replicators not ghosted yet (first in front): they follow the last scene object.
+    cover: Deque[Any] = field(default_factory=deque)
     #: A server move the client has not taken yet, and until when it is held (``World3D.hold_move``).
     hold: Optional[Tuple[float, float, float]] = None
     hold_until: float = 0.0
@@ -261,14 +263,16 @@ class World3D:
         if old is not None:
             self.stats.links_replaced += 1
             self.detach(old, "replaced by a new link")
-        # The scene without its objects: they follow nearest-first (_feed).
-        link = ServerLink(request, now, replace(self.scene, objects=[]), address=address)
+        # The scene without its objects: they follow nearest-first (_feed), and the replicators
+        # (ground cover, up to 16 ghosts the client grows pieces from) after the last object.
+        link = ServerLink(request, now, replace(self.scene, objects=[], replicators=[]), address=address)
         session = Session3D(player, link, address, peer_ip(address[0]) or address[0],
                             position=tuple(link.player.position), last_move=now,
                             nickname=str(getattr(player, "nickname", "") or ""),
                             chat=str(getattr(player, "chat", "") or ""), move_budget_at=now)
         session.tcp_chat = session.chat
         session.queue = list(self.scene.objects)
+        session.cover = deque(self.scene.replicators)
         self._sort_queue(session)
         self._feed(session, FEED_FIRST)
         terrain = self.scene.terrain
@@ -346,9 +350,12 @@ class World3D:
                 logger.exception("3D cross-play bridge tick failed")
         self._relay(now)
         for session in list(self.sessions.values()):
-            if session.queue and not _updates_waiting(session.link):
+            if (session.queue or session.cover) and not _updates_waiting(session.link):
                 target = FEED_WITH_TERRAIN if session.link.terrain_pending else FEED_ALONE
-                self._feed(session, target - _creates_waiting(session.link))
+                if session.queue:
+                    self._feed(session, target - _creates_waiting(session.link))
+                else:
+                    self._feed_cover(session, target - _creates_waiting(session.link))
         return sent
 
     # -- scene objects, nearest first ------------------------------------------------------
@@ -371,6 +378,12 @@ class World3D:
         for _ in range(min(count, len(queue))):
             obj = queue.pop()
             if not session.link.upsert_object(obj):
+                self.stats.ghosts_refused += 1
+
+    def _feed_cover(self, session: Session3D, count: int) -> None:
+        """Ghost the next ``count`` ground-cover replicators (only once every scene object is out)."""
+        for _ in range(min(max(count, 0), len(session.cover))):
+            if not session.link.upsert_replicator(session.cover.popleft()):
                 self.stats.ghosts_refused += 1
 
     def receive(self, session: Session3D, data: bytes, now: float) -> None:
